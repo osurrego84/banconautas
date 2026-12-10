@@ -1,0 +1,8 @@
+{
+  "name": "posman",
+  "version": "0.1.0",
+  "description": "Réplica básica de Postman: colecciones y requests",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

@@ -1,0 +1,108 @@
+:root {
+  --bg: #1e1e1e;
+  --panel: #252526;
+  --panel-2: #2d2d2d;
+  --border: #3a3a3a;
+  --text: #e6e6e6;
+  --muted: #9a9a9a;
+  --accent: #ff6c37;
+  --accent-hover: #ff8455;
+  --hover: #333;
+  --selected: #3a3d41;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+}
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+.center { text-align: center; }
+
+/* Barra superior */
+.topbar { height: 44px; display: flex; align-items: center; padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.brand { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.logo { width: 24px; height: 24px; border-radius: 50%; background: var(--accent); display: grid; place-items: center; color: #fff; font-size: 13px; }
+
+.layout { flex: 1; display: flex; min-height: 0; }
+
+/* Botones */
+.btn { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 6px 12px; cursor: pointer; font: inherit; }
+.btn:hover:not(:disabled) { background: var(--hover); }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn-small { padding: 3px 8px; font-size: 12px; }
+kbd { font-size: 11px; color: var(--muted); margin-left: 4px; }
+
+/* Sidebar */
+.sidebar { width: 300px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow-y: auto; }
+.sidebar-head { display: flex; justify-content: space-between; align-items: center; padding: 12px; font-weight: 600; }
+.search { margin: 0 12px 8px; padding: 6px 8px; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 4px; }
+
+.tree { list-style: none; margin: 0; padding: 0; }
+.tree ul { list-style: none; margin: 0; padding: 0; }
+.row { display: flex; align-items: center; gap: 6px; padding: 5px 8px 5px 12px; cursor: pointer; user-select: none; }
+.row:hover { background: var(--hover); }
+.row.selected { background: var(--selected); }
+.row .label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .actions { display: none; gap: 2px; }
+.row:hover .actions { display: flex; }
+.icon-btn { background: none; border: none; color: var(--muted); cursor: pointer; padding: 2px 5px; border-radius: 3px; font-size: 13px; }
+.icon-btn:hover { background: var(--panel-2); color: var(--text); }
+.caret { width: 12px; color: var(--muted); font-size: 10px; }
+.req-row { padding-left: 32px; }
+.empty-col { padding: 4px 8px 6px 32px; font-size: 12px; }
+
+.method { font-size: 10px; font-weight: 700; width: 42px; flex-shrink: 0; }
+.m-GET { color: #6bdd9a; }
+.m-POST { color: #ffe47e; }
+.m-PUT { color: #74aef6; }
+.m-PATCH { color: #c0a8e1; }
+.m-DELETE { color: #f79a8e; }
+.m-HEAD, .m-OPTIONS { color: #9a9a9a; }
+
+/* Main */
+.main { flex: 1; overflow: auto; }
+.welcome { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
+.welcome h1 { margin: 0; font-weight: 500; }
+
+.editor { padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+.editor-head { display: flex; justify-content: space-between; align-items: center; }
+.breadcrumb { display: flex; align-items: center; gap: 6px; }
+.name-input { background: transparent; border: 1px solid transparent; color: var(--text); font: inherit; font-weight: 600; padding: 4px 6px; border-radius: 4px; min-width: 240px; }
+.name-input:hover, .name-input:focus { border-color: var(--border); outline: none; }
+.dirty { color: var(--accent); font-size: 12px; }
+
+.urlbar { display: flex; gap: 0; }
+.method-select { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-right: none; border-radius: 4px 0 0 4px; padding: 8px; font: inherit; font-weight: 600; }
+.url-input { flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 8px 10px; font: inherit; margin-right: 8px; border-radius: 0 4px 4px 0; }
+.url-input:focus, .method-select:focus { outline: 1px solid var(--accent); }
+
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); }
+.tab { background: none; border: none; border-bottom: 2px solid transparent; color: var(--muted); padding: 8px 12px; cursor: pointer; font: inherit; }
+.tab.active { color: var(--text); border-bottom-color: var(--accent); }
+.tab .count { color: var(--accent); font-size: 11px; margin-left: 3px; }
+
+.kv { width: 100%; border-collapse: collapse; }
+.kv th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; padding: 6px; border-bottom: 1px solid var(--border); }
+.kv td { border-bottom: 1px solid var(--border); padding: 0; }
+.kv td:first-child, .kv th:first-child { width: 32px; text-align: center; }
+.kv td:last-child, .kv th:last-child { width: 32px; }
+.kv input[type=text] { width: 100%; background: transparent; border: none; color: var(--text); padding: 8px 6px; font: inherit; }
+.kv input[type=text]:focus { outline: 1px solid var(--border); }
+
+.body-input { width: 100%; min-height: 260px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 10px; font-family: Consolas, "Courier New", monospace; font-size: 13px; resize: vertical; }
+
+/* Modal */
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: grid; place-items: center; }
+.modal-box { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 20px; width: 380px; display: flex; flex-direction: column; gap: 12px; }
+.modal-box h3 { margin: 0; font-weight: 500; }
+.modal-box input { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 8px; font: inherit; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }

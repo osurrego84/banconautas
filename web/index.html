@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Posman</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">P</span> Posman</div>
+  </header>
+
+  <div class="layout">
+    <!-- Barra lateral: colecciones -->
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <span>Colecciones</span>
+        <button id="btn-new-collection" class="btn btn-small" title="Nueva colección">+ Nueva</button>
+      </div>
+      <input id="search" class="search" type="search" placeholder="Buscar…" />
+      <ul id="collection-list" class="tree"></ul>
+      <p id="empty-sidebar" class="muted center hidden">Aún no tienes colecciones.<br />Crea una con <b>+ Nueva</b>.</p>
+    </aside>
+
+    <!-- Panel principal: editor de request -->
+    <main class="main">
+      <section id="welcome" class="welcome">
+        <h1>Bienvenido a Posman</h1>
+        <p class="muted">Crea una colección y añádele requests para empezar.</p>
+        <button id="btn-welcome-new" class="btn btn-primary">Crear colección</button>
+      </section>
+
+      <section id="editor" class="editor hidden">
+        <div class="editor-head">
+          <div class="breadcrumb">
+            <span id="crumb-collection" class="muted"></span>
+            <span class="muted">/</span>
+            <input id="req-name" class="name-input" />
+            <span id="dirty-dot" class="dirty hidden" title="Cambios sin guardar">●</span>
+          </div>
+          <button id="btn-save" class="btn">Guardar <kbd>Ctrl+S</kbd></button>
+        </div>
+
+        <div class="urlbar">
+          <select id="req-method" class="method-select">
+            <option>GET</option><option>POST</option><option>PUT</option>
+            <option>PATCH</option><option>DELETE</option><option>HEAD</option><option>OPTIONS</option>
+          </select>
+          <input id="req-url" class="url-input" placeholder="https://api.ejemplo.com/recurso" />
+          <button class="btn btn-primary" disabled title="Próximamente">Enviar</button>
+        </div>
+
+        <nav class="tabs">
+          <button class="tab active" data-tab="params">Params</button>
+          <button class="tab" data-tab="headers">Headers</button>
+          <button class="tab" data-tab="body">Body</button>
+        </nav>
+
+        <div class="tab-panel" data-panel="params">
+          <table class="kv"><thead><tr><th></th><th>Key</th><th>Value</th><th></th></tr></thead><tbody id="params-body"></tbody></table>
+        </div>
+        <div class="tab-panel hidden" data-panel="headers">
+          <table class="kv"><thead><tr><th></th><th>Key</th><th>Value</th><th></th></tr></thead><tbody id="headers-body"></tbody></table>
+        </div>
+        <div class="tab-panel hidden" data-panel="body">
+          <textarea id="req-body" class="body-input" placeholder='{ "clave": "valor" }' spellcheck="false"></textarea>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal genérico para pedir un nombre -->
+  <div id="modal" class="modal hidden">
+    <form id="modal-form" class="modal-box">
+      <h3 id="modal-title"></h3>
+      <input id="modal-input" required />
+      <div class="modal-actions">
+        <button type="button" id="modal-cancel" class="btn">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Aceptar</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

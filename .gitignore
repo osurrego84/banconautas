@@ -1,0 +1,8 @@
+﻿# Compilación de Rust
+/target
+
+# Ejecutables, zips y datos personales (colecciones, historial)
+/dist
+
+# Ajustes locales de herramientas
+.claude/settings.local.json
