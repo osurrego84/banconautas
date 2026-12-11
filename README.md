@@ -17,7 +17,8 @@ Cliente de APIs de escritorio hecho en Rust (egui/eframe).
 - **Generar código** (botón **</> Código**): cURL, Python (requests), JavaScript (fetch) y PowerShell.
 - **Importar cURL** (formatos bash, cmd y PowerShell): `-X`, `-H`, `-d/--data*`, `--json`, `-u`, `-G`, `-I`, `-A`, `-b`, `-F`…
 - **Enviar** (botón o `Ctrl+Enter`): la respuesta muestra el estado, el tiempo, el tamaño, el body y los headers.
-- **Vistas del body**: **Pretty** (formateado y con colores), **Raw** (tal cual llega) y **Preview** (árbol JSON plegable o vista de texto del HTML, con un botón para abrirlo en el navegador).
+- **Vistas del body**: **Pretty** (formateado y con colores), **Raw** (tal cual llega) y **Preview** (árbol JSON plegable o vista de texto del HTML, con un botón para abrirlo en el navegador). Los JSON/XML grandes (hasta 20 MB) también se colorean sin perder fluidez.
+- **Respuestas binarias**: las imágenes (PNG, JPEG, GIF, WebP, BMP, ICO) se muestran como imagen; PDF, zip y demás se pueden guardar como archivo.
 - **Formato**: Auto (según el Content-Type o el contenido), JSON, XML, HTML o Text.
 - **Respuesta**: pestañas Body, Headers y Cookies; copiar o guardar la respuesta en un archivo.
 - **Tema** claro u oscuro (botón arriba a la derecha).

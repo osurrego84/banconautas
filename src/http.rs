@@ -3,6 +3,7 @@
 use crate::prepare::{self, Prepared};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
@@ -21,9 +22,71 @@ pub struct HttpResponse {
     /// true si el body se recortó al guardarlo en el historial.
     #[serde(default)]
     pub truncated: bool,
+    /// Body binario (imagen, PDF, zip…): los bytes tal cual. `body` queda vacío.
+    /// No se guarda en el historial en disco.
+    #[serde(skip)]
+    pub bytes: Option<Arc<Vec<u8>>>,
+}
+
+/// true si el Content-Type corresponde a contenido binario (no texto).
+pub fn is_binary_type(content_type: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if ct.contains("svg") || ct.contains("json") || ct.contains("xml") || ct.contains("javascript") {
+        return false;
+    }
+    ct.starts_with("image/")
+        || ct.starts_with("audio/")
+        || ct.starts_with("video/")
+        || ct.starts_with("font/")
+        || matches!(
+            ct.as_str(),
+            "application/octet-stream"
+                | "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/x-gzip"
+                | "application/x-7z-compressed"
+                | "application/x-tar"
+                | "application/vnd.ms-excel"
+                | "application/msword"
+                | "application/wasm"
+        )
+        || ct.starts_with("application/vnd.openxmlformats")
+}
+
+/// Separa un body en texto o binario según su Content-Type y su contenido.
+fn split_body(content_type: &str, bytes: Vec<u8>) -> (String, Option<Arc<Vec<u8>>>) {
+    if bytes.is_empty() {
+        return (String::new(), None);
+    }
+    if is_binary_type(content_type) {
+        return (String::new(), Some(Arc::new(bytes)));
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => (text, None),
+        Err(e) => {
+            let bytes = e.into_bytes();
+            // Un byte nulo al principio delata un binario sin Content-Type; si no, es texto
+            // con otra codificación (p. ej. Latin-1) y se muestra tal cual.
+            if bytes.iter().take(8192).any(|&b| b == 0) {
+                (String::new(), Some(Arc::new(bytes)))
+            } else {
+                (String::from_utf8_lossy(&bytes).into_owned(), None)
+            }
+        }
+    }
 }
 
 impl HttpResponse {
+    /// Tipo MIME de una respuesta binaria que es una imagen que se puede mostrar.
+    pub fn image_type(&self) -> Option<&'static str> {
+        self.bytes.as_ref()?;
+        let ct = self.header("content-type").unwrap_or("").to_ascii_lowercase();
+        ["png", "jpeg", "jpg", "gif", "webp", "bmp", "x-icon", "vnd.microsoft.icon"]
+            .into_iter()
+            .find(|t| ct.starts_with(&format!("image/{t}")))
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
@@ -77,22 +140,30 @@ pub fn send(req: &Prepared) -> SendResult {
     let start = Instant::now();
     let mut response = agent.run(request).map_err(describe_error)?;
     let status = response.status();
-    let headers = response
+    let headers: Vec<(String, String)> = response
         .headers()
         .iter()
         .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
         .collect();
     let bytes = response.body_mut().with_config().limit(MAX_BODY).read_to_vec().map_err(describe_error)?;
     let elapsed = start.elapsed();
+    let size = bytes.len();
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let (body, bytes) = split_body(&content_type, bytes);
 
     Ok(HttpResponse {
         status: status.as_u16(),
         reason: status.canonical_reason().unwrap_or("").to_string(),
         headers,
-        body: String::from_utf8_lossy(&bytes).into_owned(),
-        size: bytes.len(),
+        body,
+        size,
         elapsed_ms: elapsed.as_millis() as u64,
         truncated: false,
+        bytes,
     })
 }
 
@@ -100,7 +171,13 @@ fn describe_error(e: ureq::Error) -> String {
     match e {
         ureq::Error::Timeout(_) => "Se agotó el tiempo de espera (60 s).".into(),
         ureq::Error::HostNotFound => "No se encontró el servidor (revisa la URL o tu conexión).".into(),
-        ureq::Error::Io(io) => format!("Error de conexión: {io}"),
+        // En Windows los fallos de DNS y de conexión llegan como errores del sistema.
+        ureq::Error::Io(io) => match io.raw_os_error() {
+            Some(11001 | 11002 | 11004) => "No se encontró el servidor (revisa la URL o tu conexión).".into(),
+            Some(10061) => "El servidor rechazó la conexión (¿está encendido y en ese puerto?).".into(),
+            Some(10060) => "El servidor no respondió a tiempo.".into(),
+            _ => format!("Error de conexión: {io}"),
+        },
         other => format!("Error: {other}"),
     }
 }
@@ -110,6 +187,20 @@ mod tests {
     use super::*;
     use crate::model::{KeyValue, Request};
     use crate::prepare::{Vars, prepare as prep};
+
+    #[test]
+    fn separa_texto_y_binario() {
+        let png = vec![0x89, b'P', b'N', b'G', 0, 0, 0, 13];
+        assert!(split_body("image/png", png.clone()).1.is_some());
+        assert!(split_body("", png).1.is_some(), "binario sin Content-Type (bytes nulos)");
+        assert!(split_body("application/pdf", b"%PDF-1.7".to_vec()).1.is_some());
+        let (text, bin) = split_body("application/json; charset=utf-8", b"{\"a\":1}".to_vec());
+        assert_eq!((text.as_str(), bin.is_none()), ("{\"a\":1}", true));
+        assert!(split_body("image/svg+xml", b"<svg/>".to_vec()).1.is_none());
+        // Latin-1 sin bytes nulos: se muestra como texto.
+        let (text, bin) = split_body("text/html; charset=iso-8859-1", vec![b'a', 0xF1, b'o']);
+        assert!(bin.is_none() && text.starts_with('a'));
+    }
 
     fn send(req: &Request) -> SendResult {
         super::send(&prep(req, &crate::model::Auth::None, &Vars::default()))

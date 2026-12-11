@@ -137,6 +137,7 @@ mod tests {
             size: body.len(),
             elapsed_ms: 5,
             truncated: false,
+            bytes: None,
         }
     }
 

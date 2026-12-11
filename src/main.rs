@@ -27,6 +27,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Banconautas",
         options,
-        Box::new(|cc| Ok(Box::new(app::BanconautasApp::new(cc)))),
+        Box::new(|cc| {
+            // Para mostrar respuestas que son imágenes (PNG, JPEG, GIF, WebP…).
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            Ok(Box::new(app::BanconautasApp::new(cc)))
+        }),
     )
 }

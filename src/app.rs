@@ -98,6 +98,8 @@ struct BodyView {
     job: Option<LayoutJob>,
     /// "1\n2\n3…" para la columna de números de línea.
     line_numbers: String,
+    /// Bodies grandes: una línea coloreada por fila (se dibujan solo las visibles).
+    rows: Vec<LayoutJob>,
     warning: Option<String>,
     json: Option<serde_json::Value>,
     html: Option<format::HtmlPreview>,
@@ -302,6 +304,7 @@ fn build_body_view(id: u64, resp: &HttpResponse, fmt: BodyFormat, mode: ViewMode
         text: String::new(),
         job: None,
         line_numbers: String::new(),
+        rows: vec![],
         warning: None,
         json: None,
         html: None,
@@ -315,6 +318,8 @@ fn build_body_view(id: u64, resp: &HttpResponse, fmt: BodyFormat, mode: ViewMode
                 let lines = t.lines().count().max(1);
                 let width = lines.to_string().len();
                 v.line_numbers = (1..=lines).map(|n| format!("{n:>width$}")).collect::<Vec<_>>().join("\n");
+            } else if t.len() <= format::MAX_COLORED {
+                v.rows = format::split_lines(&format::highlight(fmt, &t, font.clone(), pal));
             }
             v.text = t;
         }
@@ -348,6 +353,23 @@ fn code_block(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         ui.set_min_size(ui.available_size());
         add_contents(ui);
     });
+}
+
+/// Extensión de archivo para guardar un body binario.
+fn binary_extension(content_type: &str) -> &'static str {
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match ct.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/gzip" | "application/x-gzip" => "gz",
+        _ => "bin",
+    }
 }
 
 fn new_request_dialog(col: u64, folder: &str) -> Action {
@@ -799,6 +821,25 @@ impl BanconautasApp {
             return;
         }
 
+        if let Some(bytes) = resp.bytes.clone() {
+            self.binary_view(ui, entry.id, &resp, &bytes);
+            return;
+        }
+        if resp.body.is_empty() && resp.size == 0 {
+            ui.add_space(10.0);
+            ui.weak("La respuesta no tiene body.");
+            return;
+        }
+        if resp.body.is_empty() && resp.size > 0 {
+            ui.add_space(10.0);
+            ui.weak(format!(
+                "Contenido binario ({}, {}). No se guarda en el historial: vuelve a enviar el request para verlo.",
+                resp.header("content-type").unwrap_or("tipo desconocido"),
+                http::format_size(resp.size)
+            ));
+            return;
+        }
+
         // Barra: Pretty | Raw | Preview  ·  formato  ·  copiar
         let detected = format::detect(resp.header("content-type"), &resp.body);
         let effective = if self.body_format == BodyFormat::Auto { detected } else { self.body_format };
@@ -917,7 +958,8 @@ impl BanconautasApp {
             }
         };
 
-        match (self.view_mode, effective) {
+        // Cada respuesta tiene su propio scroll (si no, la siguiente se abre a media página).
+        ui.push_id(("body-view", view.key.0), |ui| match (self.view_mode, effective) {
             (ViewMode::Raw, _) => read_only_text(ui, &view.text, true),
             (ViewMode::Preview, BodyFormat::Json) if view.json.is_some() => code_block(ui, |ui| {
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
@@ -952,8 +994,70 @@ impl BanconautasApp {
                         });
                     });
                 }),
+                None if !view.rows.is_empty() => code_block(ui, |ui| {
+                    // Body grande: solo se dibujan las filas visibles.
+                    let gutter = format::palette(dark).gutter;
+                    let font = TextStyle::Monospace.resolve(ui.style());
+                    let row_h = ui.fonts_mut(|f| f.row_height(&font));
+                    let width = view.rows.len().to_string().len();
+                    egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row_h, view.rows.len(), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for i in range {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.add(
+                                    egui::Label::new(RichText::new(format!("{:>width$}", i + 1)).monospace().color(gutter))
+                                        .selectable(false),
+                                );
+                                ui.add(egui::Label::new(view.rows[i].clone()).selectable(true).wrap_mode(TextWrapMode::Extend));
+                            });
+                        }
+                    });
+                }),
                 None => read_only_text(ui, &view.text, false),
             },
+        });
+    }
+
+    /// Respuesta binaria: la imagen si lo es, y siempre la opción de guardarla.
+    fn binary_view(&mut self, ui: &mut egui::Ui, id: u64, resp: &HttpResponse, bytes: &std::sync::Arc<Vec<u8>>) {
+        let ct = resp.header("content-type").unwrap_or("application/octet-stream").to_string();
+        let image = resp.image_type();
+        let mut save = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if image.is_some() { "🖼 Imagen" } else { "📦 Contenido binario" }).strong());
+            ui.weak(format!("{ct} · {}", http::format_size(bytes.len())));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("💾 Guardar").on_hover_text("Guardar el archivo recibido").clicked() {
+                    save = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if save {
+            let ext = binary_extension(&ct);
+            if let Some(path) = rfd::FileDialog::new().set_title("Guardar respuesta").set_file_name(format!("respuesta.{ext}")).save_file() {
+                self.status = match std::fs::write(&path, bytes.as_slice()) {
+                    Ok(()) => format!("Archivo guardado en {}", path.display()),
+                    Err(e) => format!("No se pudo guardar: {e}"),
+                };
+            }
+        }
+        match image {
+            Some(kind) => code_block(ui, |ui| {
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    let uri = format!("bytes://respuesta-{id}.{}", kind.replace("x-icon", "ico").replace("vnd.microsoft.icon", "ico"));
+                    let img = egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes.clone().as_slice().into()))
+                        .max_size(ui.available_size())
+                        .fit_to_original_size(1.0)
+                        .show_loading_spinner(true);
+                    ui.add(img);
+                });
+            }),
+            None => {
+                ui.add_space(10.0);
+                ui.weak("Esta respuesta no es texto ni una imagen. Usa «Guardar» para descargar el archivo y abrirlo con su programa.");
+            }
         }
     }
 
@@ -2543,7 +2647,11 @@ impl eframe::App for BanconautasApp {
                     .default_size((h * 0.6).max(240.0))
                     .min_size((h * 0.35).max(180.0))
                     .max_size(h - 140.0)
-                    .show(ui, |ui| self.response_view(ui));
+                    .show(ui, |ui| {
+                        // Sin esto el panel se encoge al contenido (p. ej. «Pulsa Enviar…») y se queda pequeño.
+                        ui.set_min_height(ui.max_rect().height());
+                        self.response_view(ui)
+                    });
                 self.editor(ui);
             } else {
                 self.welcome(ui);

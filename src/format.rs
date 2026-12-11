@@ -236,7 +236,31 @@ pub fn indent_markup(src: &str, html: bool) -> String {
 // Resaltado de sintaxis
 // ---------------------------------------------------------------------------
 
+/// Hasta este tamaño el body se dibuja como un solo bloque (se puede seleccionar todo).
 pub const MAX_HIGHLIGHT: usize = 300 * 1024;
+/// Hasta este tamaño se colorea; por encima de `MAX_HIGHLIGHT` se dibuja línea a línea
+/// (solo las líneas visibles), así los JSON grandes siguen siendo fluidos.
+pub const MAX_COLORED: usize = 20 * 1024 * 1024;
+
+/// Parte un texto coloreado en una línea por elemento (sin el salto de línea).
+pub fn split_lines(job: &LayoutJob) -> Vec<LayoutJob> {
+    let mut lines = vec![];
+    let mut line = LayoutJob::default();
+    for section in &job.sections {
+        let text = &job.text[section.byte_range.start.0..section.byte_range.end.0];
+        let mut pieces = text.split('\n').peekable();
+        while let Some(piece) = pieces.next() {
+            if !piece.is_empty() {
+                line.append(piece, 0.0, section.format.clone());
+            }
+            if pieces.peek().is_some() {
+                lines.push(std::mem::take(&mut line));
+            }
+        }
+    }
+    lines.push(line);
+    lines
+}
 
 /// Colores del resaltado (distintos para tema oscuro y claro).
 #[derive(Clone, Copy, Debug)]
@@ -299,7 +323,7 @@ impl Painter {
 /// Texto con colores según el formato. Para textos muy grandes no se colorea.
 pub fn highlight(format: BodyFormat, text: &str, font: FontId, pal: Palette) -> LayoutJob {
     let mut p = Painter::new(font, pal);
-    if text.len() > MAX_HIGHLIGHT {
+    if text.len() > MAX_COLORED {
         p.add(text, pal.text);
         return p.job;
     }
@@ -583,6 +607,8 @@ mod tests {
         assert_eq!(highlight(BodyFormat::Json, text, FontId::monospace(12.0), palette(true)).text, text);
         let xml = "<a x=\"1\">hi</a>";
         assert_eq!(highlight(BodyFormat::Xml, xml, FontId::monospace(12.0), palette(false)).text, xml);
+        let lines = split_lines(&highlight(BodyFormat::Json, text, FontId::monospace(12.0), palette(true)));
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), text.split('\n').collect::<Vec<_>>());
     }
 
     #[test]
