@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod codegen;
+mod postman;
+mod prepare;
 mod curl;
 mod format;
 mod history;

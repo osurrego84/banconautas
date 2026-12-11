@@ -1,6 +1,6 @@
 [package]
 name = "banconautas"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Banconautas: cliente de APIs (colecciones, requests, importar cURL y envío HTTP)"
 
@@ -13,6 +13,7 @@ base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dirs = "7.0.0"
 eframe = "0.38.0"
+rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 # TLS nativo de Windows (SChannel): sin OpenSSL ni dependencias de compilación extra.

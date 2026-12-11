@@ -1,6 +1,9 @@
 // Interfaz gráfica de Banconautas.
 
+use crate::codegen;
 use crate::curl;
+use crate::postman;
+use crate::prepare::{self, Prepared, Vars};
 use crate::format::{self, BodyFormat};
 use crate::history::{self, History};
 use crate::http::{self, HttpResponse, SendResult};
@@ -18,6 +21,7 @@ const ERROR_RED: Color32 = Color32::from_rgb(247, 120, 110);
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Params,
+    Auth,
     Headers,
     Body,
 }
@@ -26,6 +30,7 @@ enum Tab {
 enum RespTab {
     Body,
     Headers,
+    Cookies,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Hash, Debug)]
@@ -106,16 +111,44 @@ struct SaveAsState {
     open_after: bool,
 }
 
+/// Edición de entornos y variables globales (se trabaja sobre una copia).
+struct EnvState {
+    envs: Vec<Environment>,
+    globals: Vec<KeyValue>,
+    /// None = variables globales.
+    sel: Option<u64>,
+}
+
+/// Ajustes de una colección: variables y autenticación.
+struct ColState {
+    id: u64,
+    name: String,
+    variables: Vec<KeyValue>,
+    auth: Auth,
+    auth_tab: bool,
+}
+
+struct CodeState {
+    prepared: Prepared,
+    lang: codegen::Lang,
+    code: String,
+}
+
 enum Dialog {
     Name { title: String, value: String, action: NameAction },
     Confirm { message: String, action: ConfirmAction },
     ImportCurl(ImportState),
     SaveAs(SaveAsState),
+    Environments(EnvState),
+    CollectionSettings(ColState),
+    Code(CodeState),
 }
 
 enum Action {
     Open(Opened),
     Show(Dialog),
+    EditCollection(u64),
+    ExportCollection(u64),
     Duplicate(u64, u64),
     SaveHistory(u64),
     DeleteHistory(u64),
@@ -275,6 +308,93 @@ fn code_block(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+/// Nombre de archivo sin caracteres que Windows no admite.
+fn safe_file_name(name: &str) -> String {
+    let s: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    if s.trim().is_empty() { "coleccion".into() } else { s.trim().to_string() }
+}
+
+/// Cookies de las cabeceras Set-Cookie: (nombre, valor, atributos).
+fn parse_cookies(headers: &[(String, String)]) -> Vec<(String, String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| {
+            let mut parts = v.split(';');
+            let first = parts.next().unwrap_or("");
+            let (name, value) = first.split_once('=').unwrap_or((first, ""));
+            let attrs = parts.map(str::trim).filter(|a| !a.is_empty()).collect::<Vec<_>>().join("; ");
+            (name.trim().to_string(), value.trim().to_string(), attrs)
+        })
+        .collect()
+}
+
+/// Editor de autenticación. `id` distingue varios editores visibles a la vez.
+fn auth_editor(ui: &mut egui::Ui, id: &str, auth: &mut Auth, allow_inherit: bool, inherited: Option<&Auth>) -> bool {
+    let mut changed = false;
+    let mut kinds = vec![];
+    if allow_inherit {
+        kinds.push(Auth::Inherit);
+    }
+    kinds.extend([
+        Auth::None,
+        Auth::Bearer { token: String::new() },
+        Auth::Basic { username: String::new(), password: String::new() },
+        Auth::ApiKey { key: String::new(), value: String::new(), in_query: false },
+    ]);
+    ui.horizontal(|ui| {
+        ui.label("Tipo:");
+        egui::ComboBox::from_id_salt((id, "auth-type")).width(200.0).selected_text(auth.label()).show_ui(ui, |ui| {
+            for k in kinds {
+                let same = std::mem::discriminant(auth) == std::mem::discriminant(&k);
+                if ui.selectable_label(same, k.label()).clicked() && !same {
+                    *auth = k;
+                    changed = true;
+                }
+            }
+        });
+    });
+    ui.add_space(6.0);
+    let field = |ui: &mut egui::Ui, label: &str, value: &mut String, secret: bool| {
+        ui.label(label);
+        let r = ui.add(TextEdit::singleline(value).password(secret).desired_width(360.0).font(TextStyle::Monospace));
+        ui.end_row();
+        r.changed()
+    };
+    egui::Grid::new((id, "auth-grid")).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| match auth {
+        Auth::Inherit => {
+            ui.weak(format!("Se usa la de la colección: {}", inherited.map_or("Sin autenticación", Auth::label)));
+            ui.end_row();
+        }
+        Auth::None => {
+            ui.weak("No se envía autenticación.");
+            ui.end_row();
+        }
+        Auth::Bearer { token } => changed |= field(ui, "Token", token, false),
+        Auth::Basic { username, password } => {
+            changed |= field(ui, "Usuario", username, false);
+            changed |= field(ui, "Contraseña", password, true);
+        }
+        Auth::ApiKey { key, value, in_query } => {
+            changed |= field(ui, "Key", key, false);
+            changed |= field(ui, "Value", value, false);
+            ui.label("Añadir en");
+            egui::ComboBox::from_id_salt((id, "apikey-in"))
+                .selected_text(if *in_query { "Query params" } else { "Header" })
+                .show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(in_query, false, "Header").changed();
+                    changed |= ui.selectable_value(in_query, true, "Query params").changed();
+                });
+            ui.end_row();
+        }
+    });
+    if !matches!(auth, Auth::Inherit | Auth::None) {
+        ui.add_space(4.0);
+        ui.weak("Puedes usar variables, por ejemplo {{token}}.");
+    }
+    changed
+}
+
 /// Abre el body en el navegador del sistema (vista previa completa de HTML).
 fn open_in_browser(body: &str) -> Result<(), String> {
     let path = std::env::temp_dir().join("banconautas-vista-previa.html");
@@ -354,16 +474,96 @@ impl BanconautasApp {
 
     // ---------- Envío HTTP ----------
 
+    /// Colección de la que viene lo abierto (para sus variables y su auth).
+    fn source_of(&self, origin: Opened) -> Option<(u64, u64)> {
+        match origin {
+            Opened::Saved(c, r) => Some((c, r)),
+            Opened::History(h) => self.history.get(h).and_then(|e| e.source),
+        }
+    }
+
+    /// Request listo para enviar: variables sustituidas y auth aplicada.
+    fn prepared(&self, req: &Request, col: Option<u64>) -> Prepared {
+        let collection = col.and_then(|c| self.store.collection(c));
+        let auth = prepare::effective_auth(req, collection);
+        prepare::prepare(req, auth, &Vars::for_store(&self.store, col))
+    }
+
     fn start_send(&mut self, ctx: &egui::Context) {
         let (Some(origin), Some(draft)) = (self.opened, self.draft.as_ref()) else { return };
         let request = draft.cleaned();
-        let source = match origin {
-            Opened::Saved(c, r) => Some((c, r)),
-            Opened::History(h) => self.history.get(h).and_then(|e| e.source),
+        let source = self.source_of(origin);
+        let prepared = self.prepared(&request, source.map(|(c, _)| c));
+        self.status = if prepared.missing.is_empty() {
+            String::new()
+        } else {
+            format!("⚠ Variables sin definir (se envían tal cual): {}", prepared.missing.iter().map(|m| format!("{{{{{m}}}}}")).collect::<Vec<_>>().join(", "))
         };
         let ctx = ctx.clone();
-        let rx = http::send_async(request.clone(), move || ctx.request_repaint());
+        let rx = http::send_async(prepared, move || ctx.request_repaint());
         self.pending = Some(Pending { origin, source, request, rx, started: Instant::now() });
+    }
+
+    fn open_code_dialog(&mut self) {
+        let (Some(origin), Some(draft)) = (self.opened, self.draft.as_ref()) else { return };
+        let request = draft.cleaned();
+        let prepared = self.prepared(&request, self.source_of(origin).map(|(c, _)| c));
+        let lang = codegen::Lang::Curl;
+        let code = codegen::generate(lang, &prepared);
+        self.dialog = Some(Dialog::Code(CodeState { prepared, lang, code }));
+    }
+
+    fn import_postman_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Importar colección o entorno de Postman")
+            .add_filter("Postman (JSON)", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let result = std::fs::read_to_string(&path)
+            .map_err(|e| format!("No se pudo leer el archivo: {e}"))
+            .and_then(|text| postman::import(&text, &mut || self.store.new_id()));
+        match result {
+            Ok(postman::Imported::Collection(c)) => {
+                self.status = format!("Importada la colección «{}» ({} requests)", c.name, c.requests.len());
+                self.store.collections.push(c);
+                self.side_tab = SideTab::Collections;
+            }
+            Ok(postman::Imported::Environment(e)) => {
+                self.status = format!("Importado el entorno «{}» ({} variables). Actívalo arriba a la derecha.", e.name, e.values.len());
+                self.store.environments.push(e);
+            }
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        }
+        self.persist();
+    }
+
+    fn export_collection(&mut self, id: u64) {
+        let Some(col) = self.store.collection(id) else { return };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportar colección (formato Postman v2.1)")
+            .set_file_name(format!("{}.postman_collection.json", safe_file_name(&col.name)))
+            .add_filter("Postman (JSON)", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        self.status = match std::fs::write(&path, postman::export_collection(col)) {
+            Ok(()) => format!("Colección exportada a {}", path.display()),
+            Err(e) => format!("No se pudo exportar: {e}"),
+        };
+    }
+
+    fn env_dialog(&self) -> Dialog {
+        Dialog::Environments(EnvState {
+            envs: self.store.environments.clone(),
+            globals: self.store.globals.clone(),
+            sel: self.store.active_env.or_else(|| self.store.environments.first().map(|e| e.id)),
+        })
     }
 
     fn poll_response(&mut self) {
@@ -435,7 +635,33 @@ impl BanconautasApp {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.resp_tab, RespTab::Body, "Body");
             ui.selectable_value(&mut self.resp_tab, RespTab::Headers, format!("Headers ({})", resp.headers.len()));
+            let cookies = parse_cookies(&resp.headers);
+            ui.selectable_value(&mut self.resp_tab, RespTab::Cookies, format!("Cookies ({})", cookies.len()));
         });
+
+        if self.resp_tab == RespTab::Cookies {
+            let cookies = parse_cookies(&resp.headers);
+            if cookies.is_empty() {
+                ui.add_space(10.0);
+                ui.weak("La respuesta no trae cookies (cabecera Set-Cookie).");
+                return;
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("resp-cookies").num_columns(3).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                    ui.strong("Nombre");
+                    ui.strong("Valor");
+                    ui.strong("Atributos");
+                    ui.end_row();
+                    for (name, value, attrs) in &cookies {
+                        ui.strong(name);
+                        ui.add(egui::Label::new(value.as_str()).selectable(true));
+                        ui.weak(attrs);
+                        ui.end_row();
+                    }
+                });
+            });
+            return;
+        }
 
         if self.resp_tab == RespTab::Headers {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -455,6 +681,7 @@ impl BanconautasApp {
         let effective = if self.body_format == BodyFormat::Auto { detected } else { self.body_format };
         let mut copy = false;
         let mut browser = false;
+        let mut save_file = false;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.view_mode, ViewMode::Pretty, "Pretty");
             ui.selectable_value(&mut self.view_mode, ViewMode::Raw, "Raw");
@@ -474,6 +701,9 @@ impl BanconautasApp {
                 .response
                 .on_hover_text("Formato con el que se interpreta el body");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("💾 Guardar").on_hover_text("Guardar la respuesta en un archivo").clicked() {
+                    save_file = true;
+                }
                 if ui.button("📋 Copiar").clicked() {
                     copy = true;
                 }
@@ -515,6 +745,20 @@ impl BanconautasApp {
         if copy {
             ui.ctx().copy_text(view.text.clone());
             self.status = "Copiado al portapapeles".into();
+        }
+        if save_file {
+            let ext = match effective {
+                BodyFormat::Json => "json",
+                BodyFormat::Xml => "xml",
+                BodyFormat::Html => "html",
+                _ => "txt",
+            };
+            if let Some(path) = rfd::FileDialog::new().set_title("Guardar respuesta").set_file_name(format!("respuesta.{ext}")).save_file() {
+                self.status = match std::fs::write(&path, &resp.body) {
+                    Ok(()) => format!("Respuesta guardada en {}", path.display()),
+                    Err(e) => format!("No se pudo guardar: {e}"),
+                };
+            }
         }
         if browser {
             self.status = match open_in_browser(&resp.body) {
@@ -613,6 +857,7 @@ impl BanconautasApp {
         let mut draft = request;
         ensure_trailing(&mut draft.params);
         ensure_trailing(&mut draft.headers);
+        ensure_trailing(&mut draft.urlencoded);
         self.opened = Some(target);
         self.draft = Some(draft);
         self.shown = shown;
@@ -673,7 +918,7 @@ impl BanconautasApp {
             Target::Existing(id) => id,
             Target::New => {
                 let id = self.store.new_id();
-                self.store.collections.push(Collection { id, name: new_name.trim().to_string(), requests: vec![] });
+                self.store.collections.push(Collection::new(id, new_name.trim()));
                 id
             }
         }
@@ -683,6 +928,20 @@ impl BanconautasApp {
         match action {
             Action::Open(target) => self.open(target, false),
             Action::Show(d) => self.dialog = Some(d),
+            Action::EditCollection(c) => {
+                if let Some(col) = self.store.collection(c) {
+                    let mut variables = col.variables.clone();
+                    ensure_trailing(&mut variables);
+                    self.dialog = Some(Dialog::CollectionSettings(ColState {
+                        id: c,
+                        name: col.name.clone(),
+                        variables,
+                        auth: col.auth.clone(),
+                        auth_tab: false,
+                    }));
+                }
+            }
+            Action::ExportCollection(c) => self.export_collection(c),
             Action::Duplicate(c, r) => {
                 let id = self.store.new_id();
                 if let Some(col) = self.store.collection_mut(c) {
@@ -718,7 +977,7 @@ impl BanconautasApp {
         match action {
             NameAction::NewCollection => {
                 let id = self.store.new_id();
-                self.store.collections.push(Collection { id, name, requests: vec![] });
+                self.store.collections.push(Collection::new(id, name));
             }
             NameAction::RenameCollection(c) => {
                 if let Some(col) = self.store.collection_mut(c) {
@@ -935,6 +1194,14 @@ impl BanconautasApp {
                         }));
                         ui.close();
                     }
+                    if ui.button("⚙ Variables y autenticación").clicked() {
+                        actions.push(Action::EditCollection(col.id));
+                        ui.close();
+                    }
+                    if ui.button("⤒ Exportar (Postman v2.1)").clicked() {
+                        actions.push(Action::ExportCollection(col.id));
+                        ui.close();
+                    }
                     if ui.button("✏ Renombrar").clicked() {
                         actions.push(Action::Show(Dialog::Name {
                             title: "Renombrar colección".into(),
@@ -1041,10 +1308,10 @@ impl BanconautasApp {
             ui.add_space(ui.available_height() * 0.35);
             ui.heading(RichText::new("Bienvenido a Banconautas").size(28.0));
             ui.add_space(6.0);
-            ui.weak("Crea una colección y añádele requests, o importa un comando cURL.");
+            ui.weak("Crea una colección y añádele requests, o importa un comando cURL o una colección de Postman.");
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 290.0).max(0.0) / 2.0);
+                ui.add_space((ui.available_width() - 470.0).max(0.0) / 2.0);
                 if ui.add(egui::Button::new(RichText::new("Crear colección").color(Color32::WHITE)).fill(ACCENT)).clicked() {
                     self.dialog = Some(Dialog::Name {
                         title: "Nueva colección".into(),
@@ -1054,6 +1321,9 @@ impl BanconautasApp {
                 }
                 if ui.button("⤓ Importar cURL").clicked() {
                     self.dialog = Some(self.new_import_dialog());
+                }
+                if ui.button("⤓ Importar de Postman").clicked() {
+                    self.import_postman_file();
                 }
             });
         });
@@ -1070,10 +1340,14 @@ impl BanconautasApp {
         };
         let from_history = matches!(opened, Opened::History(_));
         let sending = self.pending.as_ref().is_some_and(|p| p.origin == opened);
+        let col = self.source_of(opened).map(|(c, _)| c);
+        let inherited = col.and_then(|c| self.store.collection(c)).map(|c| c.auth.clone());
+        let resolved = self.draft.as_ref().map(|d| self.prepared(&d.cleaned(), col));
         let Some(draft) = self.draft.as_mut() else { return };
         let mut changed = false;
         let mut save = false;
         let mut send = false;
+        let mut code = false;
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1089,6 +1363,9 @@ impl BanconautasApp {
                 let label = if from_history { "💾 Guardar en colección" } else { "💾 Guardar  (Ctrl+S)" };
                 if ui.button(label).clicked() {
                     save = true;
+                }
+                if ui.button("</> Código").on_hover_text("Generar código: cURL, Python, JavaScript, PowerShell").clicked() {
+                    code = true;
                 }
             });
         });
@@ -1110,9 +1387,19 @@ impl BanconautasApp {
             let url = ui.add(
                 TextEdit::singleline(&mut draft.url)
                     .font(TextStyle::Monospace)
-                    .hint_text("https://api.ejemplo.com/recurso")
+                    .hint_text("https://api.ejemplo.com/recurso  ·  usa {{variables}}")
                     .desired_width(width),
             );
+            let url = match &resolved {
+                Some(p) if draft.url.contains("{{") => {
+                    let mut tip = format!("Se enviará a:\n{}", p.url);
+                    if !p.missing.is_empty() {
+                        tip.push_str(&format!("\n\n⚠ Sin definir: {}", p.missing.join(", ")));
+                    }
+                    url.on_hover_text(tip)
+                }
+                _ => url,
+            };
             if url.changed() {
                 let disabled: Vec<KeyValue> =
                     draft.params.iter().filter(|p| !p.enabled && !p.is_empty()).cloned().collect();
@@ -1133,8 +1420,19 @@ impl BanconautasApp {
         let label = |name: &str, n: usize| if n > 0 { format!("{name} ({n})") } else { name.to_string() };
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Params, label("Params", count(&draft.params)));
+            let auth_label = match &draft.auth {
+                Auth::Inherit | Auth::None => "Auth".to_string(),
+                a => format!("Auth ({})", a.label()),
+            };
+            ui.selectable_value(&mut self.tab, Tab::Auth, auth_label);
             ui.selectable_value(&mut self.tab, Tab::Headers, label("Headers", count(&draft.headers)));
-            ui.selectable_value(&mut self.tab, Tab::Body, label("Body", usize::from(!draft.body.is_empty())));
+            let body_label = match draft.body_mode {
+                BodyMode::None => "Body".to_string(),
+                BodyMode::Raw if draft.body.is_empty() => "Body".to_string(),
+                BodyMode::Raw => format!("Body ({})", draft.raw_type.label()),
+                m => format!("Body ({})", m.label()),
+            };
+            ui.selectable_value(&mut self.tab, Tab::Body, body_label);
         });
         ui.separator();
 
@@ -1145,35 +1443,84 @@ impl BanconautasApp {
                     changed = true;
                 }
             }
-            Tab::Headers => changed |= kv_table(ui, "headers", &mut draft.headers),
+            Tab::Auth => {
+                ui.add_space(4.0);
+                changed |= auth_editor(ui, "request", &mut draft.auth, col.is_some(), inherited.as_ref());
+            }
+            Tab::Headers => {
+                changed |= kv_table(ui, "headers", &mut draft.headers);
+                if let Some(p) = &resolved {
+                    let auto: Vec<&(String, String)> = p
+                        .headers
+                        .iter()
+                        .filter(|(k, _)| !draft.headers.iter().any(|h| h.enabled && h.key.trim().eq_ignore_ascii_case(k)))
+                        .collect();
+                    if !auto.is_empty() {
+                        ui.add_space(6.0);
+                        ui.weak("Se añaden automáticamente:");
+                        for (k, v) in auto {
+                            let v = if k.eq_ignore_ascii_case("authorization") { "••••••".to_string() } else { v.clone() };
+                            ui.weak(format!("   {k}: {v}"));
+                        }
+                    }
+                }
+            }
             Tab::Body => {
                 ui.horizontal(|ui| {
-                    if ui.button("{ } Formatear JSON").clicked() {
-                        match serde_json::from_str::<serde_json::Value>(&draft.body) {
-                            Ok(v) => {
-                                draft.body = serde_json::to_string_pretty(&v).unwrap_or_default();
-                                changed = true;
+                    for m in BodyMode::ALL {
+                        changed |= ui.radio_value(&mut draft.body_mode, m, m.label()).changed();
+                    }
+                    if draft.body_mode == BodyMode::Raw {
+                        ui.separator();
+                        egui::ComboBox::from_id_salt("raw-type").width(100.0).selected_text(draft.raw_type.label()).show_ui(ui, |ui| {
+                            for t in RawType::ALL {
+                                changed |= ui.selectable_value(&mut draft.raw_type, t, t.label()).changed();
                             }
-                            Err(e) => self.status = format!("El body no es JSON válido: {e}"),
+                        });
+                        if ui.button("{ } Formatear JSON").clicked() {
+                            match serde_json::from_str::<serde_json::Value>(&draft.body) {
+                                Ok(v) => {
+                                    draft.body = serde_json::to_string_pretty(&v).unwrap_or_default();
+                                    draft.raw_type = RawType::Json;
+                                    changed = true;
+                                }
+                                Err(e) => self.status = format!("El body no es JSON válido: {e}"),
+                            }
                         }
                     }
                 });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    changed |= ui
-                        .add(
-                            TextEdit::multiline(&mut draft.body)
-                                .code_editor()
-                                .hint_text("{ \"clave\": \"valor\" }")
-                                .desired_rows(18)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
-                });
+                if matches!(draft.method.as_str(), "GET" | "HEAD") && draft.body_mode != BodyMode::None {
+                    ui.weak("Nota: los requests GET y HEAD se envían sin body.");
+                }
+                ui.add_space(4.0);
+                match draft.body_mode {
+                    BodyMode::None => {
+                        ui.weak("Este request no tiene body.");
+                    }
+                    BodyMode::Raw => {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            changed |= ui
+                                .add(
+                                    TextEdit::multiline(&mut draft.body)
+                                        .code_editor()
+                                        .hint_text("{ \"clave\": \"valor\" }")
+                                        .desired_rows(18)
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .changed();
+                        });
+                    }
+                    BodyMode::UrlEncoded => changed |= kv_table(ui, "urlencoded", &mut draft.urlencoded),
+                    BodyMode::FormData => changed |= form_table(ui, &mut draft.form),
+                }
             }
         }
 
         if changed {
             self.dirty = true;
+        }
+        if code {
+            self.open_code_dialog();
         }
         if save {
             self.save();
@@ -1272,6 +1619,144 @@ impl BanconautasApp {
                     }
                 });
             }
+            Dialog::Environments(st) => {
+                ui.set_width(760.0);
+                ui.heading("Entornos y variables");
+                ui.weak("Usa {{nombre}} en la URL, headers, body o auth. Prioridad: entorno activo > colección > globales.");
+                ui.add_space(6.0);
+                let mut delete = None;
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(200.0);
+                        ui.selectable_value(&mut st.sel, None, "🌐 Globales");
+                        ui.separator();
+                        for e in &st.envs {
+                            let active = self.store.active_env == Some(e.id);
+                            let text = if active { format!("✔ {}", e.name) } else { e.name.clone() };
+                            ui.selectable_value(&mut st.sel, Some(e.id), text);
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("➕ Nuevo entorno").clicked() {
+                            let id = self.store.new_id();
+                            st.envs.push(Environment { id, name: format!("Entorno {}", st.envs.len() + 1), values: vec![] });
+                            st.sel = Some(id);
+                        }
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_min_height(300.0);
+                        match st.sel.and_then(|id| st.envs.iter_mut().find(|e| e.id == id)) {
+                            Some(env) => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Nombre:");
+                                    ui.add(TextEdit::singleline(&mut env.name).desired_width(220.0));
+                                    if ui.button("⤒ Exportar").on_hover_text("Exportar en formato Postman").clicked() {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_file_name(format!("{}.postman_environment.json", safe_file_name(&env.name)))
+                                            .add_filter("Postman (JSON)", &["json"])
+                                            .save_file()
+                                        {
+                                            self.status = match std::fs::write(&path, postman::export_environment(env)) {
+                                                Ok(()) => format!("Entorno exportado a {}", path.display()),
+                                                Err(e) => format!("No se pudo exportar: {e}"),
+                                            };
+                                        }
+                                    }
+                                    if ui.button("🗑 Eliminar").clicked() {
+                                        delete = Some(env.id);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                kv_table(ui, "env-values", &mut env.values);
+                            }
+                            None => {
+                                ui.label("Variables globales: valen para todas las colecciones y entornos.");
+                                ui.add_space(4.0);
+                                kv_table(ui, "global-values", &mut st.globals);
+                            }
+                        }
+                    });
+                });
+                if let Some(id) = delete {
+                    st.envs.retain(|e| e.id != id);
+                    st.sel = None;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Guardar")).clicked() {
+                        accepted = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        closed = true;
+                    }
+                });
+            }
+            Dialog::CollectionSettings(st) => {
+                ui.set_width(620.0);
+                ui.heading(format!("Colección «{}»", st.name));
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut st.auth_tab, false, "Variables");
+                    ui.selectable_value(&mut st.auth_tab, true, format!("Autenticación ({})", st.auth.label()));
+                });
+                ui.separator();
+                ui.allocate_ui(egui::vec2(600.0, 260.0), |ui| {
+                    ui.set_min_height(240.0);
+                    if st.auth_tab {
+                        ui.weak("La usan los requests de la colección que tengan «Heredar de la colección».");
+                        ui.add_space(4.0);
+                        auth_editor(ui, "collection", &mut st.auth, false, None);
+                    } else {
+                        ui.weak("Disponibles como {{nombre}} en todos los requests de esta colección.");
+                        ui.add_space(4.0);
+                        kv_table(ui, "col-vars", &mut st.variables);
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Guardar")).clicked() {
+                        accepted = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        closed = true;
+                    }
+                });
+            }
+            Dialog::Code(st) => {
+                ui.set_width(720.0);
+                ui.heading("Código del request");
+                ui.horizontal(|ui| {
+                    ui.label("Lenguaje:");
+                    let before = st.lang;
+                    egui::ComboBox::from_id_salt("code-lang").width(180.0).selected_text(st.lang.label()).show_ui(ui, |ui| {
+                        for l in codegen::Lang::ALL {
+                            ui.selectable_value(&mut st.lang, l, l.label());
+                        }
+                    });
+                    if st.lang != before {
+                        st.code = codegen::generate(st.lang, &st.prepared);
+                    }
+                });
+                if !st.prepared.missing.is_empty() {
+                    ui.colored_label(Color32::from_rgb(255, 170, 80), format!("⚠ Variables sin definir: {}", st.prepared.missing.join(", ")));
+                }
+                ui.weak("Las variables ya están sustituidas. Ojo: el código incluye tus tokens o contraseñas.");
+                ui.add_space(4.0);
+                egui::ScrollArea::both().max_height(380.0).show(ui, |ui| {
+                    let mut text = st.code.as_str();
+                    ui.add(TextEdit::multiline(&mut text).code_editor().desired_width(f32::INFINITY).desired_rows(14));
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary("📋 Copiar")).clicked() {
+                        ui.ctx().copy_text(st.code.clone());
+                        self.status = "Código copiado al portapapeles".into();
+                        closed = true;
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        closed = true;
+                    }
+                });
+            }
             Dialog::ImportCurl(st) => {
                 ui.set_width(620.0);
                 ui.heading("Importar cURL");
@@ -1349,6 +1834,29 @@ impl BanconautasApp {
                 Dialog::Confirm { action, .. } => self.apply_confirm(action),
                 Dialog::ImportCurl(st) => self.import_curl(st),
                 Dialog::SaveAs(st) => self.save_as(st),
+                Dialog::Environments(mut st) => {
+                    for e in &mut st.envs {
+                        e.values.retain(|v| !v.is_empty());
+                    }
+                    st.globals.retain(|v| !v.is_empty());
+                    if self.store.active_env.is_some_and(|id| !st.envs.iter().any(|e| e.id == id)) {
+                        self.store.active_env = None;
+                    }
+                    self.store.environments = st.envs;
+                    self.store.globals = st.globals;
+                    self.persist();
+                    self.status = "Entornos guardados ✔".into();
+                }
+                Dialog::CollectionSettings(mut st) => {
+                    st.variables.retain(|v| !v.is_empty());
+                    if let Some(col) = self.store.collection_mut(st.id) {
+                        col.variables = st.variables;
+                        col.auth = st.auth;
+                    }
+                    self.persist();
+                    self.status = "Colección guardada ✔".into();
+                }
+                Dialog::Code(_) => {}
             }
         } else if !closed && self.dialog.is_none() {
             self.dialog = Some(dialog);
@@ -1363,6 +1871,7 @@ fn kv_table(ui: &mut egui::Ui, id: &str, rows: &mut Vec<KeyValue>) -> bool {
     let mut remove = None;
     let last = rows.len() - 1;
     let col_width = ((ui.available_width() - 90.0) / 2.0).max(120.0);
+    let row_h = ui.spacing().interact_size.y;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new(id).num_columns(4).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -1377,8 +1886,74 @@ fn kv_table(ui: &mut egui::Ui, id: &str, rows: &mut Vec<KeyValue>) -> bool {
                 } else {
                     changed |= ui.checkbox(&mut row.enabled, "").changed();
                 }
-                changed |= ui.add(TextEdit::singleline(&mut row.key).hint_text("Key").desired_width(col_width)).changed();
-                changed |= ui.add(TextEdit::singleline(&mut row.value).hint_text("Value").desired_width(col_width)).changed();
+                changed |= ui.add_sized([col_width, row_h], TextEdit::singleline(&mut row.key).hint_text("Key")).changed();
+                changed |= ui.add_sized([col_width, row_h], TextEdit::singleline(&mut row.value).hint_text("Value")).changed();
+                if i == last {
+                    ui.label("");
+                } else if ui.small_button("🗑").on_hover_text("Quitar").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+    });
+
+    if let Some(i) = remove {
+        rows.remove(i);
+        changed = true;
+    }
+    changed
+}
+
+/// Tabla del body form-data: cada campo es texto o un archivo. Devuelve true si algo cambió.
+fn form_table(ui: &mut egui::Ui, rows: &mut Vec<FormField>) -> bool {
+    if rows.last().is_none_or(|r| !r.is_empty()) {
+        rows.push(FormField { enabled: true, ..Default::default() });
+    }
+    let mut changed = false;
+    let mut remove = None;
+    let last = rows.len() - 1;
+    let col_width = ((ui.available_width() - 200.0) / 2.0).max(120.0);
+    let row_h = ui.spacing().interact_size.y;
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("form-data").num_columns(5).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label("");
+            ui.strong("Key");
+            ui.strong("Tipo");
+            ui.strong("Value");
+            ui.label("");
+            ui.end_row();
+            for (i, row) in rows.iter_mut().enumerate() {
+                if i == last {
+                    ui.label("");
+                } else {
+                    changed |= ui.checkbox(&mut row.enabled, "").changed();
+                }
+                changed |= ui.add_sized([col_width, row_h], TextEdit::singleline(&mut row.key).hint_text("Key")).changed();
+                egui::ComboBox::from_id_salt(("form-type", i))
+                    .width(70.0)
+                    .selected_text(if row.is_file { "Archivo" } else { "Texto" })
+                    .show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(&mut row.is_file, false, "Texto").changed();
+                        changed |= ui.selectable_value(&mut row.is_file, true, "Archivo").changed();
+                    });
+                if row.is_file {
+                    ui.horizontal(|ui| {
+                        let name = std::path::Path::new(&row.value)
+                            .file_name()
+                            .map_or_else(|| "(ningún archivo)".to_string(), |n| n.to_string_lossy().into_owned());
+                        if ui.button("📂 Elegir…").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().set_title("Elegir archivo para enviar").pick_file() {
+                                row.value = path.display().to_string();
+                                changed = true;
+                            }
+                        }
+                        ui.label(name).on_hover_text(&row.value);
+                    });
+                } else {
+                    changed |= ui.add_sized([col_width, row_h], TextEdit::singleline(&mut row.value).hint_text("Value")).changed();
+                }
                 if i == last {
                     ui.label("");
                 } else if ui.small_button("🗑").on_hover_text("Quitar").clicked() {
@@ -1416,14 +1991,41 @@ impl eframe::App for BanconautasApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("● Banconautas").strong().size(18.0).color(ACCENT));
                 ui.separator();
-                if ui.button("⤓ Importar cURL").clicked() {
-                    self.dialog = Some(self.new_import_dialog());
+                let mut import_postman = false;
+                ui.menu_button("⤓ Importar", |ui| {
+                    if ui.button("Comando cURL…").clicked() {
+                        self.dialog = Some(self.new_import_dialog());
+                        ui.close();
+                    }
+                    if ui.button("Archivo de Postman (colección o entorno)…").clicked() {
+                        import_postman = true;
+                        ui.close();
+                    }
+                });
+                if import_postman {
+                    self.import_postman_file();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if self.dark { "☀ Tema claro" } else { "🌙 Tema oscuro" };
                     if ui.button(label).on_hover_text("Cambiar entre tema claro y oscuro").clicked() {
                         self.toggle_theme(&ctx);
                     }
+                    ui.separator();
+                    if ui.button("⚙ Entornos").on_hover_text("Entornos y variables globales").clicked() {
+                        self.dialog = Some(self.env_dialog());
+                    }
+                    let current = self.store.active_environment().map_or_else(|| "Sin entorno".to_string(), |e| e.name.clone());
+                    let mut env_changed = false;
+                    egui::ComboBox::from_id_salt("active-env").width(160.0).selected_text(current).show_ui(ui, |ui| {
+                        env_changed |= ui.selectable_value(&mut self.store.active_env, None, "Sin entorno").changed();
+                        for e in &self.store.environments {
+                            env_changed |= ui.selectable_value(&mut self.store.active_env, Some(e.id), &e.name).changed();
+                        }
+                    });
+                    if env_changed {
+                        self.persist();
+                    }
+                    ui.weak("Entorno:");
                 });
             });
             ui.add_space(4.0);

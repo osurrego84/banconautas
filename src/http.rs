@@ -1,6 +1,6 @@
 // Envío de requests HTTP (se ejecuta en un hilo aparte para no congelar la interfaz).
 
-use crate::model::Request;
+use crate::prepare::{self, Prepared};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ impl HttpResponse {
 pub type SendResult = Result<HttpResponse, String>;
 
 /// Lanza el envío en segundo plano. `on_done` se llama al terminar (para repintar la UI).
-pub fn send_async(req: Request, on_done: impl FnOnce() + Send + 'static) -> Receiver<SendResult> {
+pub fn send_async(req: Prepared, on_done: impl FnOnce() + Send + 'static) -> Receiver<SendResult> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(send(&req));
@@ -47,22 +47,23 @@ pub fn normalize_url(url: &str) -> String {
     if url.contains("://") { url.to_string() } else { format!("http://{url}") }
 }
 
-pub fn send(req: &Request) -> SendResult {
-    if req.url.trim().is_empty() {
+pub fn send(req: &Prepared) -> SendResult {
+    let url = req.url.trim();
+    if url.is_empty() || url == "http://" {
         return Err("Escribe una URL.".into());
     }
-    let url = normalize_url(&req.url);
 
-    let mut builder = ureq::http::Request::builder().method(req.method.as_str()).uri(&url);
-    let mut has_user_agent = false;
-    for h in req.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
-        has_user_agent |= h.key.trim().eq_ignore_ascii_case("user-agent");
-        builder = builder.header(h.key.trim(), h.value.trim());
+    let mut builder = ureq::http::Request::builder().method(req.method.as_str()).uri(url);
+    for (k, v) in &req.headers {
+        builder = builder.header(k.as_str(), v.as_str());
     }
-    if !has_user_agent {
+    if !req.has_header("user-agent") {
         builder = builder.header("User-Agent", concat!("Banconautas/", env!("CARGO_PKG_VERSION")));
     }
-    let body = if matches!(req.method.as_str(), "GET" | "HEAD") { Vec::new() } else { req.body.clone().into_bytes() };
+    let (body, content_type) = prepare::body_bytes(&req.body)?;
+    if let Some(ct) = content_type.filter(|_| !req.has_header("content-type")) {
+        builder = builder.header("Content-Type", ct);
+    }
     let request = builder.body(body).map_err(|e| format!("Request no válido: {e}"))?;
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -107,7 +108,12 @@ fn describe_error(e: ureq::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::KeyValue;
+    use crate::model::{KeyValue, Request};
+    use crate::prepare::{Vars, prepare as prep};
+
+    fn send(req: &Request) -> SendResult {
+        super::send(&prep(req, &crate::model::Auth::None, &Vars::default()))
+    }
 
     #[test]
     fn adds_scheme() {
@@ -136,6 +142,7 @@ mod tests {
         post.url = "https://jsonplaceholder.typicode.com/posts".into();
         post.headers = vec![KeyValue::new("Content-Type", "application/json")];
         post.body = r#"{"title":"hola"}"#.into();
+        post.body_mode = crate::model::BodyMode::Raw;
         let r = send(&post).unwrap();
         assert_eq!(r.status, 201);
         assert!(r.body.contains("hola"));
