@@ -144,10 +144,144 @@ impl FormField {
     }
 }
 
+/// Qué parte de la respuesta mira un test o una extracción.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TestTarget {
+    #[default]
+    Status,
+    Time,
+    Header,
+    Body,
+    Json,
+}
+
+impl TestTarget {
+    pub const ALL: [TestTarget; 5] = [TestTarget::Status, TestTarget::Time, TestTarget::Header, TestTarget::Body, TestTarget::Json];
+    pub fn label(self) -> &'static str {
+        match self {
+            TestTarget::Status => "Status code",
+            TestTarget::Time => "Tiempo (ms)",
+            TestTarget::Header => "Header",
+            TestTarget::Body => "Body (texto)",
+            TestTarget::Json => "JSON",
+        }
+    }
+    /// true si necesita un dato extra (nombre del header o ruta JSON).
+    pub fn needs_path(self) -> bool {
+        matches!(self, TestTarget::Header | TestTarget::Json)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOp {
+    #[default]
+    Equals,
+    NotEquals,
+    Contains,
+    NotContains,
+    Greater,
+    Less,
+    Exists,
+    NotExists,
+}
+
+impl TestOp {
+    pub const ALL: [TestOp; 8] = [
+        TestOp::Equals,
+        TestOp::NotEquals,
+        TestOp::Contains,
+        TestOp::NotContains,
+        TestOp::Greater,
+        TestOp::Less,
+        TestOp::Exists,
+        TestOp::NotExists,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            TestOp::Equals => "es igual a",
+            TestOp::NotEquals => "no es igual a",
+            TestOp::Contains => "contiene",
+            TestOp::NotContains => "no contiene",
+            TestOp::Greater => "es mayor que",
+            TestOp::Less => "es menor que",
+            TestOp::Exists => "existe",
+            TestOp::NotExists => "no existe",
+        }
+    }
+    pub fn needs_value(self) -> bool {
+        !matches!(self, TestOp::Exists | TestOp::NotExists)
+    }
+}
+
+/// Comprobación sobre la respuesta, p. ej. «Status code es igual a 200».
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TestRule {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub target: TestTarget,
+    /// Nombre del header o ruta JSON (p. ej. `data.items[0].id`).
+    #[serde(default)]
+    pub path: String,
+    pub op: TestOp,
+    #[serde(default)]
+    pub expected: String,
+}
+
+impl Default for TestRule {
+    fn default() -> Self {
+        Self { enabled: true, target: TestTarget::Status, path: String::new(), op: TestOp::Equals, expected: "200".into() }
+    }
+}
+
+/// Dónde se guarda una variable extraída de la respuesta.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VarScope {
+    #[default]
+    Environment,
+    Collection,
+    Global,
+}
+
+impl VarScope {
+    pub const ALL: [VarScope; 3] = [VarScope::Environment, VarScope::Collection, VarScope::Global];
+    pub fn label(self) -> &'static str {
+        match self {
+            VarScope::Environment => "Entorno activo",
+            VarScope::Collection => "Colección",
+            VarScope::Global => "Globales",
+        }
+    }
+}
+
+/// Guarda un dato de la respuesta en una variable (p. ej. el token del login).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Extraction {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub variable: String,
+    pub source: TestTarget,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub scope: VarScope,
+}
+
+impl Default for Extraction {
+    fn default() -> Self {
+        Self { enabled: true, variable: String::new(), source: TestTarget::Json, path: String::new(), scope: VarScope::Environment }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Request {
     pub id: u64,
     pub name: String,
+    /// Carpeta dentro de la colección ("" = raíz; "Usuarios/Admin" = subcarpeta).
+    #[serde(default)]
+    pub folder: String,
     pub method: String,
     pub url: String,
     #[serde(default)]
@@ -166,6 +300,10 @@ pub struct Request {
     pub urlencoded: Vec<KeyValue>,
     #[serde(default)]
     pub form: Vec<FormField>,
+    #[serde(default)]
+    pub tests: Vec<TestRule>,
+    #[serde(default)]
+    pub extract: Vec<Extraction>,
 }
 
 impl Request {
@@ -183,6 +321,9 @@ impl Request {
             raw_type: RawType::Text,
             urlencoded: vec![],
             form: vec![],
+            folder: String::new(),
+            tests: vec![],
+            extract: vec![],
         }
     }
 
@@ -214,6 +355,7 @@ impl Request {
         r.headers.retain(|h| !h.is_empty());
         r.urlencoded.retain(|p| !p.is_empty());
         r.form.retain(|f| !f.is_empty());
+        r.extract.retain(|e| !e.variable.trim().is_empty());
         r
     }
 }
@@ -230,6 +372,9 @@ pub struct Collection {
     /// Auth que heredan los requests con "Heredar de la colección".
     #[serde(default = "no_auth")]
     pub auth: Auth,
+    /// Carpetas creadas a mano (pueden estar vacías). Rutas con "/".
+    #[serde(default)]
+    pub folders: Vec<String>,
 }
 
 fn no_auth() -> Auth {
@@ -238,8 +383,68 @@ fn no_auth() -> Auth {
 
 impl Collection {
     pub fn new(id: u64, name: impl Into<String>) -> Self {
-        Self { id, name: name.into(), requests: vec![], variables: vec![], auth: Auth::None }
+        Self { id, name: name.into(), requests: vec![], variables: vec![], auth: Auth::None, folders: vec![] }
     }
+
+    /// Todas las carpetas (las creadas, las usadas por requests y sus padres), ordenadas.
+    pub fn all_folders(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        for f in self.folders.iter().chain(self.requests.iter().map(|r| &r.folder)) {
+            let mut path = String::new();
+            for part in f.split('/').map(str::trim).filter(|p| !p.is_empty()) {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(part);
+                set.insert(path.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Requests de una carpeta y sus subcarpetas, en el orden del árbol (para el Runner).
+    pub fn requests_in(&self, folder: Option<&str>) -> Vec<&Request> {
+        let all = self.all_folders();
+        let mut out = vec![];
+        self.collect_requests(&normalize_folder(folder.unwrap_or("")), &all, &mut out);
+        out
+    }
+
+    /// Subcarpetas directas de `folder`, en orden alfabético.
+    pub fn subfolders<'a>(folder: &str, all: &'a [String]) -> Vec<&'a String> {
+        let mut subs: Vec<&String> = all.iter().filter(|p| folder_parent(p) == folder).collect();
+        subs.sort_by_key(|p| p.to_lowercase());
+        subs
+    }
+
+    // Mismo orden que la barra lateral: primero las subcarpetas y luego los requests.
+    fn collect_requests<'a>(&'a self, folder: &str, all: &[String], out: &mut Vec<&'a Request>) {
+        for sub in Self::subfolders(folder, all) {
+            self.collect_requests(sub, all, out);
+        }
+        out.extend(self.requests.iter().filter(|r| normalize_folder(&r.folder) == folder));
+    }
+}
+
+/// "a / b/" → "a/b"
+pub fn normalize_folder(path: &str) -> String {
+    path.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+/// true si `path` es `folder` o una subcarpeta suya.
+pub fn is_in_folder(path: &str, folder: &str) -> bool {
+    let (path, folder) = (normalize_folder(path), normalize_folder(folder));
+    folder.is_empty() || path == folder || path.starts_with(&format!("{folder}/"))
+}
+
+/// Último tramo de la ruta: "Usuarios/Admin" → "Admin".
+pub fn folder_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Carpeta padre: "Usuarios/Admin" → "Usuarios"; "Usuarios" → "".
+pub fn folder_parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
 /// Entorno: conjunto de variables que se activa desde la barra superior.

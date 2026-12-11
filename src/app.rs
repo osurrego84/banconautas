@@ -1,6 +1,8 @@
 // Interfaz gráfica de Banconautas.
 
+use crate::checks;
 use crate::codegen;
+use crate::runner;
 use crate::curl;
 use crate::postman;
 use crate::prepare::{self, Prepared, Vars};
@@ -24,6 +26,7 @@ enum Tab {
     Auth,
     Headers,
     Body,
+    Tests,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -31,6 +34,31 @@ enum RespTab {
     Body,
     Headers,
     Cookies,
+    Tests,
+}
+
+/// Una pestaña abierta en el editor.
+#[derive(Clone)]
+struct TabState {
+    opened: Opened,
+    draft: Request,
+    dirty: bool,
+    shown: Option<u64>,
+}
+
+/// Ventana del Collection Runner.
+struct RunnerState {
+    col: u64,
+    folder: Option<String>,
+    title: String,
+    total: usize,
+    iterations: u32,
+    delay_ms: u64,
+    handle: Option<runner::RunHandle>,
+    current: Option<String>,
+    results: Vec<runner::RunResult>,
+    vars_set: usize,
+    finished: Option<bool>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Hash, Debug)]
@@ -78,14 +106,19 @@ struct BodyView {
 enum NameAction {
     NewCollection,
     RenameCollection(u64),
-    NewRequest(u64),
+    /// Colección y carpeta donde se crea.
+    NewRequest(u64, String),
     RenameRequest(u64, u64),
+    /// Colección y carpeta padre.
+    NewFolder(u64, String),
+    RenameFolder(u64, String),
 }
 
 enum ConfirmAction {
     DeleteCollection(u64),
     DeleteRequest(u64, u64),
-    Discard(Opened),
+    DeleteFolder(u64, String),
+    CloseTab(usize),
     ClearHistory,
 }
 
@@ -142,11 +175,14 @@ enum Dialog {
     Environments(EnvState),
     CollectionSettings(ColState),
     Code(CodeState),
+    /// Mover un request a otra carpeta de su colección.
+    MoveRequest { col: u64, req: u64, folder: String },
 }
 
 enum Action {
     Open(Opened),
     Show(Dialog),
+    Run(u64, Option<String>),
     EditCollection(u64),
     ExportCollection(u64),
     Duplicate(u64, u64),
@@ -177,6 +213,12 @@ pub struct BanconautasApp {
     /// Expandir (true) o contraer (false) todo el árbol JSON en el próximo frame.
     tree_force: Option<bool>,
     dark: bool,
+    /// Pestañas abiertas. La activa se edita en opened/draft/dirty/shown y se copia aquí al cambiar.
+    tabs: Vec<TabState>,
+    active: usize,
+    /// Resultados de tests por entrada del historial.
+    test_results: std::collections::HashMap<u64, Vec<checks::TestResult>>,
+    runner: Option<RunnerState>,
 }
 
 /// Ajustes de la app que se guardan junto a los datos.
@@ -306,6 +348,22 @@ fn code_block(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         ui.set_min_size(ui.available_size());
         add_contents(ui);
     });
+}
+
+fn new_request_dialog(col: u64, folder: &str) -> Action {
+    Action::Show(Dialog::Name {
+        title: if folder.is_empty() { "Nuevo request".into() } else { format!("Nuevo request en «{}»", folder.replace('/', " / ")) },
+        value: "Nuevo request".into(),
+        action: NameAction::NewRequest(col, folder.to_string()),
+    })
+}
+
+fn new_folder_dialog(col: u64, parent: &str) -> Action {
+    Action::Show(Dialog::Name {
+        title: if parent.is_empty() { "Nueva carpeta".into() } else { format!("Nueva subcarpeta en «{}»", parent.replace('/', " / ")) },
+        value: "Nueva carpeta".into(),
+        action: NameAction::NewFolder(col, parent.to_string()),
+    })
 }
 
 /// Nombre de archivo sin caracteres que Windows no admite.
@@ -443,6 +501,10 @@ impl BanconautasApp {
             body_view: None,
             tree_force: None,
             dark,
+            tabs: vec![],
+            active: 0,
+            test_results: Default::default(),
+            runner: None,
         }
     }
 
@@ -490,6 +552,10 @@ impl BanconautasApp {
     }
 
     fn start_send(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() {
+            self.status = "Espera a que termine el envío en curso (o cancélalo).".into();
+            return;
+        }
         let (Some(origin), Some(draft)) = (self.opened, self.draft.as_ref()) else { return };
         let request = draft.cleaned();
         let source = self.source_of(origin);
@@ -571,9 +637,36 @@ impl BanconautasApp {
         match p.rx.try_recv() {
             Ok(result) => {
                 let p = self.pending.take().unwrap();
+                let col = p.source.map(|(c, _)| c);
+                // Tests y variables a guardar, con las variables tal como estaban al enviar.
+                let mut tests = vec![];
+                let mut saved = vec![];
+                if let Ok(resp) = &result {
+                    tests = checks::run_tests(&p.request.tests, resp, &Vars::for_store(&self.store, col));
+                    for (scope, name, value) in checks::run_extractions(&p.request.extract, resp) {
+                        let place = checks::set_var(&mut self.store, col, scope, &name, &value);
+                        saved.push(format!("{{{{{name}}}}} → {place}"));
+                    }
+                }
                 let id = self.history.push(p.source, p.request, result);
+                if !tests.is_empty() {
+                    let failed = tests.iter().filter(|t| !t.passed).count();
+                    self.status = if failed == 0 {
+                        format!("✔ {} test(s) correctos", tests.len())
+                    } else {
+                        format!("✖ {failed} de {} test(s) fallaron", tests.len())
+                    };
+                    self.test_results.insert(id, tests);
+                }
+                if !saved.is_empty() {
+                    self.status = format!("{}  ·  Variables guardadas: {}", self.status, saved.join(", ")).trim_start_matches("  ·  ").to_string();
+                    self.persist();
+                }
                 if self.opened == Some(p.origin) {
                     self.shown = Some(id);
+                }
+                for t in self.tabs.iter_mut().filter(|t| t.opened == p.origin) {
+                    t.shown = Some(id);
                 }
                 self.persist_history();
             }
@@ -637,7 +730,37 @@ impl BanconautasApp {
             ui.selectable_value(&mut self.resp_tab, RespTab::Headers, format!("Headers ({})", resp.headers.len()));
             let cookies = parse_cookies(&resp.headers);
             ui.selectable_value(&mut self.resp_tab, RespTab::Cookies, format!("Cookies ({})", cookies.len()));
+            if !entry.request.tests.iter().all(|t| !t.enabled) {
+                let results = self
+                    .test_results
+                    .entry(entry.id)
+                    .or_insert_with(|| checks::run_tests(&entry.request.tests, &resp, &Vars::for_store(&self.store, entry.source.map(|(c, _)| c))));
+                let passed = results.iter().filter(|t| t.passed).count();
+                let dark = ui.visuals().dark_mode;
+                let color = if passed == results.len() { status_color(dark, 200) } else { status_color(dark, 500) };
+                ui.selectable_value(&mut self.resp_tab, RespTab::Tests, RichText::new(format!("Tests ({passed}/{})", results.len())).color(color));
+            }
         });
+
+        if self.resp_tab == RespTab::Tests {
+            let Some(results) = self.test_results.get(&entry.id) else {
+                ui.add_space(10.0);
+                ui.weak("Este request no tiene tests. Añádelos en la pestaña Tests del request.");
+                return;
+            };
+            let dark = ui.visuals().dark_mode;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for t in results {
+                    ui.horizontal(|ui| {
+                        let (icon, color) = if t.passed { ("✔ PASA", status_color(dark, 200)) } else { ("✖ FALLA", status_color(dark, 500)) };
+                        ui.add_sized([70.0, 18.0], egui::Label::new(RichText::new(icon).strong().color(color)));
+                        ui.label(&t.name);
+                        ui.weak(format!("— {}", t.detail));
+                    });
+                }
+            });
+            return;
+        }
 
         if self.resp_tab == RespTab::Cookies {
             let cookies = parse_cookies(&resp.headers);
@@ -836,12 +959,78 @@ impl BanconautasApp {
 
     // ---------- Acciones ----------
 
-    fn open(&mut self, target: Opened, force: bool) {
-        if self.dirty && !force && self.opened != Some(target) {
+    /// Copia el estado de la pestaña activa a la lista de pestañas.
+    fn sync_active(&mut self) {
+        if let (Some(opened), Some(draft)) = (self.opened, self.draft.as_ref()) {
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                *t = TabState { opened, draft: draft.clone(), dirty: self.dirty, shown: self.shown };
+            }
+        }
+    }
+
+    /// Carga la pestaña `i` en el editor (sin guardar la anterior).
+    fn load_tab(&mut self, i: usize) {
+        let Some(t) = self.tabs.get(i).cloned() else { return };
+        self.active = i;
+        self.opened = Some(t.opened);
+        self.draft = Some(t.draft);
+        self.dirty = t.dirty;
+        self.shown = t.shown;
+    }
+
+    fn activate(&mut self, i: usize) {
+        if i != self.active {
+            self.sync_active();
+            self.load_tab(i);
+        }
+    }
+
+    fn clear_editor(&mut self) {
+        self.tabs.clear();
+        self.active = 0;
+        self.opened = None;
+        self.draft = None;
+        self.shown = None;
+        self.dirty = false;
+    }
+
+    /// Cierra la pestaña `i`; si tiene cambios sin guardar, pregunta antes (salvo `force`).
+    fn close_tab(&mut self, i: usize, force: bool) {
+        self.sync_active();
+        let Some(tab) = self.tabs.get(i) else { return };
+        if tab.dirty && !force {
             self.dialog = Some(Dialog::Confirm {
-                message: "Hay cambios sin guardar. ¿Descartarlos?".into(),
-                action: ConfirmAction::Discard(target),
+                message: format!("«{}» tiene cambios sin guardar. ¿Cerrar y descartarlos?", tab.draft.name),
+                action: ConfirmAction::CloseTab(i),
             });
+            return;
+        }
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            self.clear_editor();
+            return;
+        }
+        let next = if i < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
+        self.load_tab(next.min(self.tabs.len() - 1));
+    }
+
+    /// Cierra (sin preguntar) las pestañas que cumplan `pred`.
+    fn close_tabs_where(&mut self, pred: impl Fn(Opened) -> bool) {
+        self.sync_active();
+        let active = self.opened;
+        self.tabs.retain(|t| !pred(t.opened));
+        if self.tabs.is_empty() {
+            self.clear_editor();
+            return;
+        }
+        let i = active.and_then(|o| self.tabs.iter().position(|t| t.opened == o)).unwrap_or(0);
+        self.load_tab(i);
+    }
+
+    fn open(&mut self, target: Opened) {
+        self.sync_active();
+        if let Some(i) = self.tabs.iter().position(|t| t.opened == target) {
+            self.load_tab(i);
             return;
         }
         let (request, shown) = match target {
@@ -855,20 +1044,14 @@ impl BanconautasApp {
             },
         };
         let mut draft = request;
+        if draft.params.iter().all(KeyValue::is_empty) {
+            draft.params = params_from_url(&draft.url);
+        }
         ensure_trailing(&mut draft.params);
         ensure_trailing(&mut draft.headers);
         ensure_trailing(&mut draft.urlencoded);
-        self.opened = Some(target);
-        self.draft = Some(draft);
-        self.shown = shown;
-        self.dirty = false;
-    }
-
-    fn close_editor(&mut self) {
-        self.opened = None;
-        self.draft = None;
-        self.shown = None;
-        self.dirty = false;
+        self.tabs.push(TabState { opened: target, draft, dirty: false, shown });
+        self.load_tab(self.tabs.len() - 1);
     }
 
     fn save(&mut self) {
@@ -926,8 +1109,9 @@ impl BanconautasApp {
 
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Open(target) => self.open(target, false),
+            Action::Open(target) => self.open(target),
             Action::Show(d) => self.dialog = Some(d),
+            Action::Run(col, folder) => self.open_runner(col, folder),
             Action::EditCollection(c) => {
                 if let Some(col) = self.store.collection(c) {
                     let mut variables = col.variables.clone();
@@ -963,10 +1147,12 @@ impl BanconautasApp {
             }
             Action::DeleteHistory(h) => {
                 self.history.remove(h);
-                if self.opened == Some(Opened::History(h)) {
-                    self.close_editor();
-                } else if self.shown == Some(h) {
+                self.close_tabs_where(|o| o == Opened::History(h));
+                if self.shown == Some(h) {
                     self.shown = None;
+                }
+                for t in self.tabs.iter_mut().filter(|t| t.shown == Some(h)) {
+                    t.shown = None;
                 }
                 self.persist_history();
             }
@@ -984,13 +1170,15 @@ impl BanconautasApp {
                     col.name = name;
                 }
             }
-            NameAction::NewRequest(c) => {
+            NameAction::NewRequest(c, folder) => {
                 let id = self.store.new_id();
                 if let Some(col) = self.store.collection_mut(c) {
-                    col.requests.push(Request::new(id, name));
+                    let mut req = Request::new(id, name);
+                    req.folder = folder;
+                    col.requests.push(req);
                     self.persist();
                     self.side_tab = SideTab::Collections;
-                    self.open(Opened::Saved(c, id), false);
+                    self.open(Opened::Saved(c, id));
                 }
                 return;
             }
@@ -1000,7 +1188,50 @@ impl BanconautasApp {
                 }
                 if self.selected() == Some((c, r)) {
                     if let Some(d) = self.draft.as_mut() {
-                        d.name = name;
+                        d.name = name.clone();
+                    }
+                }
+                for t in self.tabs.iter_mut().filter(|t| t.opened == Opened::Saved(c, r)) {
+                    t.draft.name = name.clone();
+                }
+            }
+            NameAction::NewFolder(c, parent) => {
+                let path = normalize_folder(&format!("{parent}/{}", name.replace('/', "-")));
+                if let Some(col) = self.store.collection_mut(c) {
+                    if !col.all_folders().contains(&path) {
+                        col.folders.push(path);
+                    }
+                }
+            }
+            NameAction::RenameFolder(c, old) => {
+                let new = normalize_folder(&format!("{}/{}", folder_parent(&old), name.replace('/', "-")));
+                let rename = |f: &str| -> String {
+                    let f = normalize_folder(f);
+                    if f == old {
+                        new.clone()
+                    } else if let Some(rest) = f.strip_prefix(&format!("{old}/")) {
+                        format!("{new}/{rest}")
+                    } else {
+                        f
+                    }
+                };
+                if let Some(col) = self.store.collection_mut(c) {
+                    for r in &mut col.requests {
+                        r.folder = rename(&r.folder);
+                    }
+                    for f in &mut col.folders {
+                        *f = rename(f);
+                    }
+                }
+                // Las pestañas abiertas también cambian de carpeta.
+                if let (Some(Opened::Saved(tc, _)), Some(d)) = (self.opened, self.draft.as_mut()) {
+                    if tc == c {
+                        d.folder = rename(&d.folder);
+                    }
+                }
+                for t in self.tabs.iter_mut() {
+                    if matches!(t.opened, Opened::Saved(tc, _) if tc == c) {
+                        t.draft.folder = rename(&t.draft.folder);
                     }
                 }
             }
@@ -1008,29 +1239,79 @@ impl BanconautasApp {
         self.persist();
     }
 
+    fn move_request(&mut self, col: u64, req: u64, folder: String) {
+        let folder = normalize_folder(&folder);
+        if let Some(r) = self.store.request_mut(col, req) {
+            r.folder = folder.clone();
+        }
+        if self.selected() == Some((col, req)) {
+            if let Some(d) = self.draft.as_mut() {
+                d.folder = folder.clone();
+            }
+        }
+        for t in self.tabs.iter_mut().filter(|t| t.opened == Opened::Saved(col, req)) {
+            t.draft.folder = folder.clone();
+        }
+        self.persist();
+        self.status = if folder.is_empty() { "Movido a la raíz de la colección".into() } else { format!("Movido a «{folder}»") };
+    }
+
+    fn open_runner(&mut self, col: u64, folder: Option<String>) {
+        if self.runner.as_ref().is_some_and(|r| r.handle.is_some()) {
+            self.status = "Ya hay una ejecución del Runner en curso.".into();
+            return;
+        }
+        let Some(c) = self.store.collection(col) else { return };
+        let title = match &folder {
+            Some(f) => format!("{} / {}", c.name, f.replace('/', " / ")),
+            None => c.name.clone(),
+        };
+        let total = c.requests_in(folder.as_deref()).len();
+        self.runner = Some(RunnerState {
+            col,
+            folder,
+            title,
+            total,
+            iterations: 1,
+            delay_ms: 0,
+            handle: None,
+            current: None,
+            results: vec![],
+            vars_set: 0,
+            finished: None,
+        });
+    }
+
     fn apply_confirm(&mut self, action: ConfirmAction) {
         match action {
             ConfirmAction::DeleteCollection(c) => {
                 self.store.collections.retain(|x| x.id != c);
-                if self.selected().is_some_and(|(sc, _)| sc == c) {
-                    self.close_editor();
-                }
+                self.close_tabs_where(|o| matches!(o, Opened::Saved(sc, _) if sc == c));
                 self.persist();
             }
             ConfirmAction::DeleteRequest(c, r) => {
                 if let Some(col) = self.store.collection_mut(c) {
                     col.requests.retain(|x| x.id != r);
                 }
-                if self.selected() == Some((c, r)) {
-                    self.close_editor();
-                }
+                self.close_tabs_where(|o| o == Opened::Saved(c, r));
                 self.persist();
             }
-            ConfirmAction::Discard(target) => self.open(target, true),
+            ConfirmAction::DeleteFolder(c, folder) => {
+                let mut removed = vec![];
+                if let Some(col) = self.store.collection_mut(c) {
+                    removed = col.requests.iter().filter(|r| is_in_folder(&r.folder, &folder)).map(|r| r.id).collect();
+                    col.requests.retain(|r| !is_in_folder(&r.folder, &folder));
+                    col.folders.retain(|f| !is_in_folder(f, &folder));
+                }
+                self.close_tabs_where(|o| matches!(o, Opened::Saved(sc, r) if sc == c && removed.contains(&r)));
+                self.persist();
+            }
+            ConfirmAction::CloseTab(i) => self.close_tab(i, true),
             ConfirmAction::ClearHistory => {
                 self.history.entries.clear();
-                if matches!(self.opened, Some(Opened::History(_))) {
-                    self.close_editor();
+                self.close_tabs_where(|o| matches!(o, Opened::History(_)));
+                for t in self.tabs.iter_mut() {
+                    t.shown = None;
                 }
                 self.shown = None;
                 self.persist_history();
@@ -1051,7 +1332,7 @@ impl BanconautasApp {
         self.persist();
         self.status = format!("Importado «{name}»");
         self.side_tab = SideTab::Collections;
-        self.open(Opened::Saved(col_id, req_id), false);
+        self.open(Opened::Saved(col_id, req_id));
     }
 
     fn save_as(&mut self, st: SaveAsState) {
@@ -1067,11 +1348,16 @@ impl BanconautasApp {
         self.persist();
         self.status = format!("Guardado «{name}» en la colección");
         if st.open_after {
-            let shown = self.shown;
-            self.dirty = false;
-            self.open(Opened::Saved(col_id, req_id), true);
-            // Mantiene visible la respuesta que se estaba viendo.
-            self.shown = shown.or(self.shown);
+            // La pestaña del historial pasa a ser la del request guardado (conserva la respuesta).
+            if let Some(mut draft) = self.store.request(col_id, req_id).cloned() {
+                ensure_trailing(&mut draft.params);
+                ensure_trailing(&mut draft.headers);
+                ensure_trailing(&mut draft.urlencoded);
+                self.opened = Some(Opened::Saved(col_id, req_id));
+                self.draft = Some(draft);
+                self.dirty = false;
+                self.sync_active();
+            }
         }
     }
 
@@ -1126,12 +1412,13 @@ impl BanconautasApp {
 
             for col in &self.store.collections {
                 let col_match = col.name.to_lowercase().contains(&filter);
-                let reqs: Vec<&Request> = col
+                let visible: Vec<u64> = col
                     .requests
                     .iter()
                     .filter(|r| col_match || r.name.to_lowercase().contains(&filter) || r.url.to_lowercase().contains(&filter))
+                    .map(|r| r.id)
                     .collect();
-                if !filter.is_empty() && !col_match && reqs.is_empty() {
+                if !filter.is_empty() && !col_match && visible.is_empty() {
                     continue;
                 }
 
@@ -1140,58 +1427,28 @@ impl BanconautasApp {
                     .default_open(true)
                     .open(if filter.is_empty() { None } else { Some(true) });
 
+                let all = col.all_folders();
                 let resp = header.show(ui, |ui| {
-                    for req in reqs {
-                        let selected = self.selected() == Some((col.id, req.id));
-                        ui.horizontal(|ui| {
-                            method_label(ui, &req.method);
-                            let r = ui.selectable_label(selected, &req.name);
-                            let r = if req.url.is_empty() { r } else { r.on_hover_text(&req.url) };
-                            if r.clicked() {
-                                actions.push(Action::Open(Opened::Saved(col.id, req.id)));
-                            }
-                            r.context_menu(|ui| {
-                                if ui.button("✏ Renombrar").clicked() {
-                                    actions.push(Action::Show(Dialog::Name {
-                                        title: "Renombrar request".into(),
-                                        value: req.name.clone(),
-                                        action: NameAction::RenameRequest(col.id, req.id),
-                                    }));
-                                    ui.close();
-                                }
-                                if ui.button("⧉ Duplicar").clicked() {
-                                    actions.push(Action::Duplicate(col.id, req.id));
-                                    ui.close();
-                                }
-                                if ui.button("🗑 Eliminar").clicked() {
-                                    actions.push(Action::Show(Dialog::Confirm {
-                                        message: format!("¿Eliminar el request «{}»?", req.name),
-                                        action: ConfirmAction::DeleteRequest(col.id, req.id),
-                                    }));
-                                    ui.close();
-                                }
-                            });
-                        });
-                    }
-                    if col.requests.is_empty() {
+                    self.folder_tree(ui, col, "", &all, &visible, filter.is_empty() || col_match, actions);
+                    if col.requests.is_empty() && all.is_empty() {
                         ui.weak("Colección vacía.");
                     }
                     if ui.small_button("➕ Añadir request").clicked() {
-                        actions.push(Action::Show(Dialog::Name {
-                            title: "Nuevo request".into(),
-                            value: "Nuevo request".into(),
-                            action: NameAction::NewRequest(col.id),
-                        }));
+                        actions.push(new_request_dialog(col.id, ""));
                     }
                 });
 
                 resp.header_response.context_menu(|ui| {
                     if ui.button("➕ Añadir request").clicked() {
-                        actions.push(Action::Show(Dialog::Name {
-                            title: "Nuevo request".into(),
-                            value: "Nuevo request".into(),
-                            action: NameAction::NewRequest(col.id),
-                        }));
+                        actions.push(new_request_dialog(col.id, ""));
+                        ui.close();
+                    }
+                    if ui.button("📂 Nueva carpeta").clicked() {
+                        actions.push(new_folder_dialog(col.id, ""));
+                        ui.close();
+                    }
+                    if ui.button("▶ Ejecutar colección (Runner)").clicked() {
+                        actions.push(Action::Run(col.id, None));
                         ui.close();
                     }
                     if ui.button("⚙ Variables y autenticación").clicked() {
@@ -1220,6 +1477,106 @@ impl BanconautasApp {
                 });
             }
         });
+    }
+
+    /// Contenido de una carpeta: sus subcarpetas (plegables) y luego sus requests.
+    #[allow(clippy::too_many_arguments)]
+    fn folder_tree(
+        &self,
+        ui: &mut egui::Ui,
+        col: &Collection,
+        folder: &str,
+        all: &[String],
+        visible: &[u64],
+        show_empty: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let filtering = !self.filter.is_empty();
+        for sub in Collection::subfolders(folder, all) {
+            let has_visible = col.requests.iter().any(|r| visible.contains(&r.id) && is_in_folder(&r.folder, sub));
+            if !has_visible && !show_empty {
+                continue;
+            }
+            let count = col.requests.iter().filter(|r| is_in_folder(&r.folder, sub)).count();
+            let header = egui::CollapsingHeader::new(format!("📂 {}", folder_name(sub)))
+                .id_salt(("folder", col.id, sub.as_str()))
+                .default_open(false)
+                .open(if filtering { Some(true) } else { None });
+            let resp = header.show(ui, |ui| {
+                self.folder_tree(ui, col, sub, all, visible, show_empty, actions);
+                if count == 0 {
+                    ui.weak("Carpeta vacía.");
+                }
+            });
+            resp.header_response.on_hover_text(format!("{count} request(s)")).context_menu(|ui| {
+                if ui.button("➕ Añadir request").clicked() {
+                    actions.push(new_request_dialog(col.id, sub));
+                    ui.close();
+                }
+                if ui.button("📂 Nueva subcarpeta").clicked() {
+                    actions.push(new_folder_dialog(col.id, sub));
+                    ui.close();
+                }
+                if ui.add_enabled(count > 0, egui::Button::new("▶ Ejecutar carpeta (Runner)")).clicked() {
+                    actions.push(Action::Run(col.id, Some(sub.clone())));
+                    ui.close();
+                }
+                if ui.button("✏ Renombrar").clicked() {
+                    actions.push(Action::Show(Dialog::Name {
+                        title: "Renombrar carpeta".into(),
+                        value: folder_name(sub).to_string(),
+                        action: NameAction::RenameFolder(col.id, sub.clone()),
+                    }));
+                    ui.close();
+                }
+                if ui.button("🗑 Eliminar").clicked() {
+                    actions.push(Action::Show(Dialog::Confirm {
+                        message: format!("¿Eliminar la carpeta «{}» y sus {count} request(s)?", folder_name(sub)),
+                        action: ConfirmAction::DeleteFolder(col.id, sub.clone()),
+                    }));
+                    ui.close();
+                }
+            });
+        }
+
+        for req in col.requests.iter().filter(|r| normalize_folder(&r.folder) == folder && visible.contains(&r.id)) {
+            let selected = self.selected() == Some((col.id, req.id));
+            let open_tab = self.tabs.iter().any(|t| t.opened == Opened::Saved(col.id, req.id));
+            ui.horizontal(|ui| {
+                method_label(ui, &req.method);
+                let text = if open_tab && !selected { RichText::new(&req.name).italics() } else { RichText::new(&req.name) };
+                let r = ui.selectable_label(selected, text);
+                let r = if req.url.is_empty() { r } else { r.on_hover_text(&req.url) };
+                if r.clicked() {
+                    actions.push(Action::Open(Opened::Saved(col.id, req.id)));
+                }
+                r.context_menu(|ui| {
+                    if ui.button("✏ Renombrar").clicked() {
+                        actions.push(Action::Show(Dialog::Name {
+                            title: "Renombrar request".into(),
+                            value: req.name.clone(),
+                            action: NameAction::RenameRequest(col.id, req.id),
+                        }));
+                        ui.close();
+                    }
+                    if ui.button("⧉ Duplicar").clicked() {
+                        actions.push(Action::Duplicate(col.id, req.id));
+                        ui.close();
+                    }
+                    if ui.button("📂 Mover a carpeta…").clicked() {
+                        actions.push(Action::Show(Dialog::MoveRequest { col: col.id, req: req.id, folder: normalize_folder(&req.folder) }));
+                        ui.close();
+                    }
+                    if ui.button("🗑 Eliminar").clicked() {
+                        actions.push(Action::Show(Dialog::Confirm {
+                            message: format!("¿Eliminar el request «{}»?", req.name),
+                            action: ConfirmAction::DeleteRequest(col.id, req.id),
+                        }));
+                        ui.close();
+                    }
+                });
+            });
+        }
     }
 
     fn history_list(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -1433,6 +1790,8 @@ impl BanconautasApp {
                 m => format!("Body ({})", m.label()),
             };
             ui.selectable_value(&mut self.tab, Tab::Body, body_label);
+            let n = draft.tests.iter().filter(|t| t.enabled).count() + draft.extract.iter().filter(|e| e.enabled).count();
+            ui.selectable_value(&mut self.tab, Tab::Tests, label("Tests", n));
         });
         ui.separator();
 
@@ -1442,6 +1801,11 @@ impl BanconautasApp {
                     draft.url = url_with_params(&draft.url, &draft.params);
                     changed = true;
                 }
+            }
+            Tab::Tests => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    changed |= tests_editor(ui, &mut draft.tests, &mut draft.extract);
+                });
             }
             Tab::Auth => {
                 ui.add_space(4.0);
@@ -1721,6 +2085,28 @@ impl BanconautasApp {
                     }
                 });
             }
+            Dialog::MoveRequest { col, folder, .. } => {
+                ui.set_width(380.0);
+                ui.heading("Mover a carpeta");
+                ui.add_space(6.0);
+                let folders = self.store.collection(*col).map(Collection::all_folders).unwrap_or_default();
+                let shown = |f: &str| if f.is_empty() { "(raíz de la colección)".to_string() } else { f.replace('/', " / ") };
+                egui::ComboBox::from_id_salt("move-folder").width(340.0).selected_text(shown(folder)).show_ui(ui, |ui| {
+                    ui.selectable_value(folder, String::new(), shown(""));
+                    for f in &folders {
+                        ui.selectable_value(folder, f.clone(), shown(f));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Mover")).clicked() {
+                        accepted = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        closed = true;
+                    }
+                });
+            }
             Dialog::Code(st) => {
                 ui.set_width(720.0);
                 ui.heading("Código del request");
@@ -1857,6 +2243,7 @@ impl BanconautasApp {
                     self.status = "Colección guardada ✔".into();
                 }
                 Dialog::Code(_) => {}
+                Dialog::MoveRequest { col, req, folder } => self.move_request(col, req, folder),
             }
         } else if !closed && self.dialog.is_none() {
             self.dialog = Some(dialog);
@@ -1900,6 +2287,107 @@ fn kv_table(ui: &mut egui::Ui, id: &str, rows: &mut Vec<KeyValue>) -> bool {
 
     if let Some(i) = remove {
         rows.remove(i);
+        changed = true;
+    }
+    changed
+}
+
+/// Editor de tests (comprobaciones) y de variables a guardar desde la respuesta.
+fn tests_editor(ui: &mut egui::Ui, tests: &mut Vec<TestRule>, extract: &mut Vec<Extraction>) -> bool {
+    let mut changed = false;
+    ui.add_space(4.0);
+    ui.strong("Comprobaciones");
+    ui.weak("Se evalúan al recibir la respuesta. Ejemplo: Status code es igual a 200. En los valores puedes usar {{variables}}.");
+    ui.add_space(4.0);
+    let mut remove = None;
+    egui::Grid::new("tests-grid").num_columns(6).spacing([6.0, 4.0]).show(ui, |ui| {
+        for (i, t) in tests.iter_mut().enumerate() {
+            changed |= ui.checkbox(&mut t.enabled, "").changed();
+            egui::ComboBox::from_id_salt(("test-target", i)).width(110.0).selected_text(t.target.label()).show_ui(ui, |ui| {
+                for target in TestTarget::ALL {
+                    changed |= ui.selectable_value(&mut t.target, target, target.label()).changed();
+                }
+            });
+            if t.target.needs_path() {
+                let hint = if t.target == TestTarget::Json { "ruta, p. ej. data.items[0].id" } else { "nombre del header" };
+                changed |= ui.add_sized([180.0, 20.0], TextEdit::singleline(&mut t.path).hint_text(hint)).changed();
+            } else {
+                ui.label("");
+            }
+            egui::ComboBox::from_id_salt(("test-op", i)).width(110.0).selected_text(t.op.label()).show_ui(ui, |ui| {
+                for op in TestOp::ALL {
+                    changed |= ui.selectable_value(&mut t.op, op, op.label()).changed();
+                }
+            });
+            if t.op.needs_value() {
+                changed |= ui.add_sized([140.0, 20.0], TextEdit::singleline(&mut t.expected).hint_text("valor esperado")).changed();
+            } else {
+                ui.label("");
+            }
+            if ui.small_button("🗑").on_hover_text("Quitar").clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove {
+        tests.remove(i);
+        changed = true;
+    }
+    ui.horizontal(|ui| {
+        if ui.button("➕ Añadir comprobación").clicked() {
+            tests.push(TestRule::default());
+            changed = true;
+        }
+        if ui.button("➕ JSON existe").on_hover_text("Comprobar que un campo del JSON existe").clicked() {
+            tests.push(TestRule { target: TestTarget::Json, op: TestOp::Exists, expected: String::new(), ..Default::default() });
+            changed = true;
+        }
+        if ui.button("➕ Tiempo < 1000 ms").clicked() {
+            tests.push(TestRule { target: TestTarget::Time, op: TestOp::Less, expected: "1000".into(), ..Default::default() });
+            changed = true;
+        }
+    });
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.strong("Guardar en variables");
+    ui.weak("Toma un dato de la respuesta y lo guarda como variable. Ejemplo: el token del login, para usarlo luego como {{token}}.");
+    ui.add_space(4.0);
+    let mut remove = None;
+    egui::Grid::new("extract-grid").num_columns(6).spacing([6.0, 4.0]).show(ui, |ui| {
+        for (i, e) in extract.iter_mut().enumerate() {
+            changed |= ui.checkbox(&mut e.enabled, "").changed();
+            changed |= ui.add_sized([120.0, 20.0], TextEdit::singleline(&mut e.variable).hint_text("variable")).changed();
+            ui.label("←");
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("extract-source", i)).width(110.0).selected_text(e.source.label()).show_ui(ui, |ui| {
+                    for source in TestTarget::ALL {
+                        changed |= ui.selectable_value(&mut e.source, source, source.label()).changed();
+                    }
+                });
+                if e.source.needs_path() {
+                    let hint = if e.source == TestTarget::Json { "ruta, p. ej. data.token" } else { "nombre del header" };
+                    changed |= ui.add_sized([180.0, 20.0], TextEdit::singleline(&mut e.path).hint_text(hint)).changed();
+                }
+            });
+            egui::ComboBox::from_id_salt(("extract-scope", i)).width(120.0).selected_text(e.scope.label()).show_ui(ui, |ui| {
+                for scope in VarScope::ALL {
+                    changed |= ui.selectable_value(&mut e.scope, scope, scope.label()).changed();
+                }
+            });
+            if ui.small_button("🗑").on_hover_text("Quitar").clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove {
+        extract.remove(i);
+        changed = true;
+    }
+    if ui.button("➕ Añadir variable").clicked() {
+        extract.push(Extraction::default());
         changed = true;
     }
     changed
@@ -1985,6 +2473,10 @@ impl eframe::App for BanconautasApp {
         {
             self.start_send(&ctx);
         }
+        if self.dialog.is_none() && !self.tabs.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::W)) {
+            self.close_tab(self.active, false);
+        }
+        self.poll_runner();
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
@@ -2044,6 +2536,7 @@ impl eframe::App for BanconautasApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             if self.draft.is_some() {
+                egui::Panel::top("tab-bar").show(ui, |ui| self.tab_bar(ui));
                 let h = ui.available_height();
                 egui::Panel::bottom("response")
                     .resizable(true)
@@ -2057,6 +2550,219 @@ impl eframe::App for BanconautasApp {
             }
         });
 
+        self.runner_window(&ctx);
         self.dialogs(&ctx);
+    }
+}
+
+impl BanconautasApp {
+    /// Barra de pestañas de requests abiertos.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let mut activate = None;
+        let mut close = None;
+        let dark = ui.visuals().dark_mode;
+        egui::ScrollArea::horizontal().id_salt("tabs-scroll").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (i, t) in self.tabs.iter().enumerate() {
+                    let is_active = i == self.active;
+                    let (draft, dirty) = match (&self.draft, is_active) {
+                        (Some(d), true) => (d, self.dirty),
+                        _ => (&t.draft, t.dirty),
+                    };
+                    let mut job = LayoutJob::default();
+                    let font = TextStyle::Small.resolve(ui.style());
+                    let short = if draft.method == "DELETE" { "DEL" } else { draft.method.as_str() };
+                    job.append(short, 0.0, egui::TextFormat::simple(font.clone(), method_color(dark, &draft.method)));
+                    let mut name: String = draft.name.chars().take(28).collect();
+                    if draft.name.chars().count() > 28 {
+                        name.push('…');
+                    }
+                    if matches!(t.opened, Opened::History(_)) {
+                        name = format!("🕘 {name}");
+                    }
+                    if dirty {
+                        name.push_str(" ●");
+                    }
+                    job.append(&name, 6.0, egui::TextFormat::simple(TextStyle::Body.resolve(ui.style()), ui.visuals().text_color()));
+                    let r = ui.selectable_label(is_active, job).on_hover_text(if draft.url.is_empty() { "(sin URL)" } else { draft.url.as_str() });
+                    if r.clicked() {
+                        activate = Some(i);
+                    }
+                    if r.middle_clicked() {
+                        close = Some(i);
+                    }
+                    if ui.small_button("✕").on_hover_text("Cerrar (Ctrl+W)").clicked() {
+                        close = Some(i);
+                    }
+                    ui.separator();
+                }
+            });
+        });
+        if let Some(i) = activate {
+            self.activate(i);
+        }
+        if let Some(i) = close {
+            self.close_tab(i, false);
+        }
+    }
+
+    fn poll_runner(&mut self) {
+        let Some(run) = self.runner.as_mut() else { return };
+        let Some(handle) = &run.handle else { return };
+        let mut sets = vec![];
+        let mut finished = None;
+        while let Ok(msg) = handle.rx.try_recv() {
+            match msg {
+                runner::RunMsg::Running { iteration, index, name } => {
+                    run.current = Some(format!("Iteración {iteration} · {}/{} · {name}", index + 1, run.total));
+                }
+                runner::RunMsg::Done(r) => run.results.push(r),
+                runner::RunMsg::VarSet { scope, name, value } => sets.push((scope, name, value)),
+                runner::RunMsg::Finished { cancelled } => finished = Some(cancelled),
+            }
+        }
+        let col = run.col;
+        run.vars_set += sets.len();
+        if let Some(cancelled) = finished {
+            run.handle = None;
+            run.current = None;
+            run.finished = Some(cancelled);
+        }
+        for (scope, name, value) in &sets {
+            checks::set_var(&mut self.store, Some(col), *scope, name, value);
+        }
+        if !sets.is_empty() {
+            self.persist();
+        }
+    }
+
+    fn runner_window(&mut self, ctx: &egui::Context) {
+        let Some(run) = self.runner.as_mut() else { return };
+        let mut open = true;
+        let mut start = false;
+        let dark = ctx.global_style().visuals.dark_mode;
+        egui::Window::new(format!("▶ Runner · {}", run.title))
+            .id(egui::Id::unique("runner-window"))
+            .open(&mut open)
+            .default_size([640.0, 480.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let running = run.handle.is_some();
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!running, |ui| {
+                        ui.label("Iteraciones:");
+                        ui.add(egui::DragValue::new(&mut run.iterations).range(1..=100));
+                        ui.label("Espera entre requests (ms):");
+                        ui.add(egui::DragValue::new(&mut run.delay_ms).range(0..=60_000).speed(10));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if running {
+                        ui.spinner();
+                        ui.label(run.current.clone().unwrap_or_default());
+                        if ui.button("■ Detener").clicked() {
+                            if let Some(h) = &run.handle {
+                                h.cancel();
+                            }
+                        }
+                    } else {
+                        let label = if run.results.is_empty() { "▶ Ejecutar" } else { "▶ Ejecutar de nuevo" };
+                        let btn = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT);
+                        if ui.add_enabled(run.total > 0, btn).clicked() {
+                            start = true;
+                        }
+                        ui.weak(format!("{} request(s) en orden; las variables guardadas pasan al siguiente.", run.total));
+                    }
+                });
+                if run.total == 0 {
+                    ui.weak("No hay requests que ejecutar.");
+                }
+
+                if !run.results.is_empty() {
+                    let ok = run.results.iter().filter(|r| r.passed()).count();
+                    let tests: usize = run.results.iter().map(|r| r.tests.len()).sum();
+                    let tests_ok: usize = run.results.iter().map(|r| r.tests.iter().filter(|t| t.passed).count()).sum();
+                    let total_ms: u64 = run.results.iter().map(|r| r.elapsed_ms).sum();
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("✔ {ok} correctos")).strong().color(status_color(dark, 200)));
+                        let failed = run.results.len() - ok;
+                        if failed > 0 {
+                            ui.label(RichText::new(format!("✖ {failed} con fallos")).strong().color(status_color(dark, 500)));
+                        }
+                        ui.weak(format!("· tests {tests_ok}/{tests} · {total_ms} ms en total"));
+                        if run.vars_set > 0 {
+                            ui.weak(format!("· {} variable(s) guardadas", run.vars_set));
+                        }
+                        match run.finished {
+                            Some(true) => {
+                                ui.weak("· detenido");
+                            }
+                            Some(false) => {
+                                ui.weak("· terminado");
+                            }
+                            None => {}
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(running).show(ui, |ui| {
+                        for (n, r) in run.results.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let (icon, color) = if r.passed() { ("✔", status_color(dark, 200)) } else { ("✖", status_color(dark, 500)) };
+                                ui.label(RichText::new(icon).strong().color(color));
+                                ui.weak(format!("{}.", n + 1));
+                                method_label(ui, &r.method);
+                                ui.label(RichText::new(&r.name).strong()).on_hover_text(&r.url);
+                                match (r.status, &r.error) {
+                                    (Some(s), _) => {
+                                        ui.label(RichText::new(s.to_string()).strong().color(status_color(dark, s)));
+                                        ui.weak(format!("{} ms", r.elapsed_ms));
+                                    }
+                                    (None, Some(e)) => {
+                                        ui.colored_label(ERROR_RED, e);
+                                    }
+                                    _ => {}
+                                }
+                                if run.iterations > 1 {
+                                    ui.weak(format!("(iteración {})", r.iteration));
+                                }
+                            });
+                            for t in &r.tests {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(28.0);
+                                    let color = if t.passed { status_color(dark, 200) } else { status_color(dark, 500) };
+                                    ui.label(RichText::new(if t.passed { "✔" } else { "✖" }).color(color));
+                                    ui.label(RichText::new(&t.name).small());
+                                    if !t.passed {
+                                        ui.weak(RichText::new(format!("— {}", t.detail)).small());
+                                    }
+                                });
+                            }
+                        }
+                    });
+                }
+            });
+
+        if start {
+            run.results.clear();
+            run.vars_set = 0;
+            run.finished = None;
+            let repaint = ctx.clone();
+            run.handle = Some(runner::start(
+                self.store.clone(),
+                run.col,
+                run.folder.clone(),
+                run.iterations,
+                run.delay_ms,
+                move || repaint.request_repaint(),
+            ));
+        }
+        if !open {
+            if let Some(h) = run.handle.as_ref() {
+                h.cancel();
+            }
+            self.runner = None;
+        }
     }
 }
